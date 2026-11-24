@@ -1,0 +1,30 @@
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller & Inno Setup Build Outputs
+build/
+dist/
+Output/
+*.spec
+
+# Local AI Models, Binaries & Runtime Cache (Users download locally)
+models/
+bin/
+.imikeep_session/
+imikeep_config.json
+imikeep_last_edit.png
+*.gguf
+*.safetensors
+*.onnx
+*.bin
+
+# OS & Editor Junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
