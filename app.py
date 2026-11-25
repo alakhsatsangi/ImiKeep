@@ -1,15 +1,16 @@
 import os
 import sys
+import gc
+import re
 import json
 import time
-import random
 import socket
 import shutil
 import logging
 import subprocess
+import random
 from pathlib import Path
 
-# Silence non-critical unauthenticated HF Hub terminal warning while keeping zero-API-key support
 os.environ["HF_HUB_VERBOSITY"] = "error"
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
@@ -17,12 +18,12 @@ import psutil
 import cv2
 import numpy as np
 from PIL import Image, ImageFilter, ImageEnhance, ImageOps, ImageDraw
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, HfApi
 from tqdm.auto import tqdm as base_tqdm
 
 from PySide6.QtCore import (
-    Qt, QThread, Signal, QTimer, QRectF, QPoint, QSize,
-    QPropertyAnimation, QEasingCurve, QEvent
+    Qt, QThread, Signal, QTimer, QRectF, QPoint, QPointF, QSize,
+    QPropertyAnimation, QEasingCurve
 )
 from PySide6.QtGui import (
     QPixmap, QFont, QIcon, QPainter, QColor, QPen, QBrush,
@@ -32,21 +33,24 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QCheckBox, QSlider,
     QFileDialog, QProgressBar, QFrame, QMessageBox, QSizePolicy,
-    QGraphicsOpacityEffect, QStackedWidget, QButtonGroup, QSpinBox,
-    QScrollArea, QPlainTextEdit, QGridLayout
+    QGraphicsOpacityEffect, QStackedWidget, QButtonGroup,
+    QScrollArea, QPlainTextEdit, QGridLayout, QToolButton
 )
 
-# Resolve base folder reliably whether running from Python or compiled PyInstaller .exe
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 BIN_DIR = BASE_DIR / "bin"
 SESSION_DIR = BASE_DIR / ".imikeep_session"
 CONFIG_FILE = BASE_DIR / "imikeep_config.json"
 
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
 
 def load_config() -> dict:
     try:
         if CONFIG_FILE.exists():
-            return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     return {}
@@ -67,69 +71,238 @@ MODELS_DIR = Path(_CFG["models_dir"]) if _CFG.get("models_dir") else (BASE_DIR /
 MODELS_CATALOG = [
     {
         "id": "instant-tools",
-        "simple_name": "Instant Studio Tools (Every PC • Built-in)",
-        "name": "Tier 1: Instant Face-Safe Enhance (Every PC • 0 MB)",
+        "min_ram": 0,
+        "simple_name": "Built-in Instant Studio Tools (Any PC - 0 MB)",
+        "name": "Built-in: Instant Studio Engine (0 MB)",
         "repo": "builtin/local-opencv",
-        "size": "Built-in (0 MB)",
-        "license": "MIT (No API Key)",
-        "desc": "Instant local relighting, subject bokeh, bg removal & 2x upscale (<1 sec).",
+        "size": "0 MB (Built-in)",
+        "license": "MIT - Zero Download",
+        "desc": "Instant local relighting, subject bokeh, smart brush cutout, color grading & 2x upscale.",
         "files": []
     },
     {
-        "id": "flux2-klein-4b-q4",
-        "simple_name": "Fast Balanced AI (16 GB+ RAM • ~5.2 GB)",
-        "name": "Tier 2: FLUX.2-klein-4B Q4_0 (16-24 GB RAM • ~5.2 GB)",
-        "repo": "leejet/FLUX.2-klein-4B-GGUF",
-        "size": "~5.2 GB total",
-        "license": "Apache 2.0 (No API Key)",
-        "desc": "Full local diffusion: Edit photos or generate new images from text prompts.",
+        "id": "sd15-q4",
+        "min_ram": 8,
+        "simple_name": "Lite AI (8 GB+ RAM - ~1.1 GB)",
+        "name": "SD 1.5 Realistic Q4_K_M (8 GB+ RAM - ~1.1 GB)",
+        "repo": "second-state/stable-diffusion-v1-5-GGUF",
+        "size": "~1.1 GB",
+        "license": "CreativeML Open RAIL-M",
+        "desc": "Lightweight single-file diffusion model for 8 GB RAM laptops and fast local runs.",
         "files": [
-            {"role": "diffusion", "repo": "leejet/FLUX.2-klein-4B-GGUF", "filename": "flux-2-klein-4b-Q4_0.gguf"},
-            {"role": "vae", "repo": "Comfy-Org/flux2-dev", "filename": "split_files/vae/flux2-vae.safetensors"},
-            {"role": "llm", "repo": "unsloth/Qwen3-4B-GGUF", "filename": "Qwen3-4B-Q4_K_M.gguf"},
+            {
+                "role": "diffusion",
+                "repo": "second-state/stable-diffusion-v1-5-GGUF",
+                "filename": "stable-diffusion-v1-5-pruned-emaonly-Q4_K_M.gguf",
+                "match_tokens": ["q4_k_m", ".gguf"],
+            },
+        ]
+    },
+    {
+        "id": "sdxl-lightning-q4",
+        "min_ram": 12,
+        "simple_name": "Fast Portrait AI (12 GB+ RAM - ~3.6 GB)",
+        "name": "SDXL Lightning 4-Step Q4_K_M (12 GB+ RAM - ~3.6 GB)",
+        "repo": "gpustack/SDXL-Lightning-GGUF",
+        "size": "~3.6 GB",
+        "license": "OpenRAIL++",
+        "desc": "4-step fast high-resolution portrait & scene diffusion for 12-16 GB RAM PCs.",
+        "files": [
+            {
+                "role": "diffusion",
+                "repo": "gpustack/SDXL-Lightning-GGUF",
+                "filename": "sdxl_lightning_4step-Q4_K_M.gguf",
+                "match_tokens": ["4step", "q4", ".gguf"],
+            },
+        ]
+    },
+    {
+        "id": "flux2-klein-4b-q4",
+        "min_ram": 16,
+        "simple_name": "Balanced Pro AI (16 GB+ RAM - ~5.2 GB)",
+        "name": "FLUX.2-klein-4B Q4_0 (16 GB+ RAM - ~5.2 GB)",
+        "repo": "leejet/FLUX.2-klein-4B-GGUF",
+        "size": "~5.2 GB",
+        "license": "Apache 2.0",
+        "desc": "Next-gen 4B local diffusion: crisp prompt adherence for photo edits & text-to-image.",
+        "files": [
+            {
+                "role": "diffusion",
+                "repo": "leejet/FLUX.2-klein-4B-GGUF",
+                "filename": "flux-2-klein-4b-Q4_0.gguf",
+                "match_tokens": ["q4_0", ".gguf"],
+            },
+            {
+                "role": "vae",
+                "repo": "Comfy-Org/flux2-dev",
+                "filename": "split_files/vae/flux2-vae.safetensors",
+                "match_tokens": ["vae", ".safetensors"],
+            },
+            {
+                "role": "llm",
+                "repo": "unsloth/Qwen3-4B-GGUF",
+                "filename": "Qwen3-4B-Q4_K_M.gguf",
+                "match_tokens": ["q4_k_m", ".gguf"],
+            },
+        ]
+    },
+    {
+        "id": "z-image-turbo-q4",
+        "min_ram": 16,
+        "simple_name": "Photoreal Fast AI (16 GB+ RAM - ~5.4 GB)",
+        "name": "Z-Image Turbo Q4_K_M (16 GB+ RAM - ~5.4 GB)",
+        "repo": "leejet/Z-Image-Turbo-GGUF",
+        "size": "~5.4 GB",
+        "license": "Apache 2.0",
+        "desc": "High-speed photorealistic diffusion model with natural lighting and skin textures.",
+        "files": [
+            {
+                "role": "diffusion",
+                "repo": "leejet/Z-Image-Turbo-GGUF",
+                "filename": "z_image_turbo-Q4_K_M.gguf",
+                "match_tokens": ["q4_k_m", ".gguf"],
+            },
+            {
+                "role": "vae",
+                "repo": "Comfy-Org/flux2-dev",
+                "filename": "split_files/vae/flux2-vae.safetensors",
+                "match_tokens": ["vae", ".safetensors"],
+            },
+            {
+                "role": "llm",
+                "repo": "unsloth/Qwen3-4B-GGUF",
+                "filename": "Qwen3-4B-Q4_K_M.gguf",
+                "match_tokens": ["q4_k_m", ".gguf"],
+            },
+        ]
+    },
+    {
+        "id": "qwen-image-edit-q4",
+        "min_ram": 24,
+        "simple_name": "Instruction Edit AI (24 GB+ RAM - ~6.8 GB)",
+        "name": "Qwen-Image-Edit Q4_K_M (24 GB+ RAM - ~6.8 GB)",
+        "repo": "unsloth/Qwen-Image-Edit-2509-GGUF",
+        "size": "~6.8 GB",
+        "license": "Apache 2.0",
+        "desc": "Dedicated instruction-following photo editor for object, outfit, and scene edits.",
+        "files": [
+            {
+                "role": "diffusion",
+                "repo": "unsloth/Qwen-Image-Edit-2509-GGUF",
+                "filename": "Qwen-Image-Edit-2509-Q4_K_M.gguf",
+                "match_tokens": ["q4_k_m", ".gguf"],
+            },
+            {
+                "role": "vae",
+                "repo": "Comfy-Org/Qwen-Image_ComfyUI",
+                "filename": "split_files/vae/qwen_image_vae.safetensors",
+                "match_tokens": ["vae", ".safetensors"],
+            },
+            {
+                "role": "llm",
+                "repo": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+                "filename": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+                "match_tokens": ["q4_k_m", ".gguf"],
+            },
         ]
     },
     {
         "id": "flux2-klein-4b-q8",
-        "simple_name": "Maximum Detail AI (24 GB+ RAM • ~7.1 GB)",
-        "name": "Tier 3: FLUX.2-klein-4B Q8_0 High Precision (~7.1 GB)",
+        "min_ram": 24,
+        "simple_name": "Maximum Detail AI (24 GB+ RAM - ~7.1 GB)",
+        "name": "FLUX.2-klein-4B Q8_0 High Precision (24 GB+ RAM - ~7.1 GB)",
         "repo": "leejet/FLUX.2-klein-4B-GGUF",
-        "size": "~7.1 GB total",
-        "license": "Apache 2.0 (No API Key)",
-        "desc": "Higher precision 8-bit weights for maximum detail on 24 GB+ RAM systems.",
+        "size": "~7.1 GB",
+        "license": "Apache 2.0",
+        "desc": "8-bit high-precision weights for maximum fine texture and detail on 24 GB+ workstations.",
         "files": [
-            {"role": "diffusion", "repo": "leejet/FLUX.2-klein-4B-GGUF", "filename": "flux-2-klein-4b-Q8_0.gguf"},
-            {"role": "vae", "repo": "Comfy-Org/flux2-dev", "filename": "split_files/vae/flux2-vae.safetensors"},
-            {"role": "llm", "repo": "unsloth/Qwen3-4B-GGUF", "filename": "Qwen3-4B-Q4_K_M.gguf"},
+            {
+                "role": "diffusion",
+                "repo": "leejet/FLUX.2-klein-4B-GGUF",
+                "filename": "flux-2-klein-4b-Q8_0.gguf",
+                "match_tokens": ["q8_0", ".gguf"],
+            },
+            {
+                "role": "vae",
+                "repo": "Comfy-Org/flux2-dev",
+                "filename": "split_files/vae/flux2-vae.safetensors",
+                "match_tokens": ["vae", ".safetensors"],
+            },
+            {
+                "role": "llm",
+                "repo": "unsloth/Qwen3-4B-GGUF",
+                "filename": "Qwen3-4B-Q4_K_M.gguf",
+                "match_tokens": ["q4_k_m", ".gguf"],
+            },
         ]
     }
 ]
 
-PRESET_PROMPTS = [
-    ("🌅 Golden Sunset", "warm golden sunset lighting, soft rim light, natural skin tones"),
-    ("📸 Studio Portrait", "professional studio softbox portrait lighting, clean neutral backdrop"),
-    ("🧥 Dark Blazer", "wearing a tailored dark charcoal blazer, crisp editorial lighting"),
-    ("🎬 Cinematic Cool", "cinematic cool twilight color grade, subtle depth of field"),
+PROMPT_IDEAS_POOL = [
+    ("Golden Sunset", "warm golden sunset lighting, soft rim light, natural skin tones"),
+    ("Studio Softbox", "professional studio softbox portrait lighting, clean neutral backdrop"),
+    ("Editorial Blazer", "wearing a tailored dark charcoal blazer, crisp editorial lighting"),
+    ("Cinematic Cool", "cinematic cool twilight color grade, subtle depth of field"),
+    ("Cyber Neon Rain", "moody rainy city street at night, soft cyan and magenta neon reflections"),
+    ("Vintage 35mm", "shot on Kodak Portra 400 35mm film, warm grain, nostalgic afternoon light"),
+    ("Nordic Minimal", "bright airy Scandinavian daylight, soft diffused shadows, clean aesthetic"),
+    ("Dramatic Chiaroscuro", "high-contrast Rembrandt studio key light, deep moody shadows"),
+    ("Spring Botanical", "sunlit outdoor garden background, lush green bokeh, fresh morning glow"),
+    ("Corporate Headshot", "modern office glass background softly blurred, confident executive portrait"),
+    ("Warm Autumn", "crisp autumn golden hour, warm amber foliage bokeh, cozy sweater"),
+    ("Monochrome Classic", "timeless Leica black and white portrait, rich silver gelatin contrast"),
+    ("Pastel Dream", "soft pastel lavender and peach sky backdrop, airy editorial fashion light"),
+    ("Architectural Concrete", "minimalist modern concrete gallery wall, directional gallery spotlight"),
+    ("Coastal Breeze", "golden beach horizon at dusk, soft ocean mist, natural warm highlights"),
+    ("Warm Cafe Light", "cozy artisan coffee shop window light, warm tungsten background bokeh"),
 ]
 
 ASPECT_RATIOS = {
     "Original (Match Photo)": None,
-    "Square 1:1 (512×512)": (512, 512),
-    "Portrait 4:5 (512×640)": (512, 640),
-    "Story 9:16 (448×768)": (448, 768),
-    "Widescreen 16:9 (768×448)": (768, 448),
+    "Square 1:1 (512x512)": (512, 512),
+    "Portrait 4:5 (512x640)": (512, 640),
+    "Story 9:16 (448x768)": (448, 768),
+    "Widescreen 16:9 (768x448)": (768, 448),
 }
 
 BACKDROP_PRESETS = [
     ("Studio White", "#ffffff", "#ffffff", "#e2e8f0"),
+    ("Studio Yellow", "#facc15", "#fde047", "#eab308"),
     ("Pitch Black", "#09090b", "#09090b", "#27272a"),
+    ("Studio Brown", "#5c3a21", "#784b2a", "#3e2716"),
     ("Charcoal Slate", "#1e293b", "#1e293b", "#334155"),
     ("Warm Ivory", "#faf5eb", "#faf5eb", "#e7dcc8"),
     ("ID Royal Blue", "#1d4ed8", "#1d4ed8", "#3b82f6"),
     ("Studio Crimson", "#991b1b", "#991b1b", "#dc2626"),
-    ("Emerald Aura", "grad_emerald", "#065f46", "#10b981"),
-    ("Sunset Glow", "grad_sunset", "#9a3412", "#f59e0b"),
+    ("Deep Indigo", "grad_indigo", "#1e1b4b", "#4338ca"),
+    ("Warm Studio", "grad_warm", "#451a03", "#b45309"),
 ]
+
+FILTER_PRESETS = [
+    "Original",
+    "Kodak Portra",
+    "Fuji Velvia",
+    "Teal & Orange",
+    "Noir B&W",
+    "Golden Hour",
+    "Nordic Matte",
+    "Cyber Tokyo",
+]
+
+
+def sanitize_prompt(text: str) -> str:
+    cleaned = "".join(ch for ch in text if ch.isprintable() or ch in ("\n", "\t"))
+    return cleaned.strip()[:1200]
+
+
+def is_safe_image_path(path_str: str | None) -> bool:
+    if not path_str:
+        return False
+    try:
+        p = Path(path_str)
+        return p.exists() and p.is_file() and p.suffix.lower() in ALLOWED_IMAGE_EXTS
+    except OSError:
+        return False
 
 
 def has_internet_connection(timeout: float = 2.5) -> bool:
@@ -151,62 +324,177 @@ def get_free_gb(target_path: Path) -> float:
         return 0.0
 
 
-def find_valid_sd_binary():
+def find_valid_sd_binary() -> Path | None:
+    bin_resolved = BIN_DIR.resolve()
     for candidate in (BIN_DIR / "sd-cli.exe", BIN_DIR / "sd.exe"):
         try:
-            if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 100_000:
-                with open(candidate, "rb") as f:
+            resolved = candidate.resolve()
+            if bin_resolved not in resolved.parents:
+                continue
+            if resolved.exists() and resolved.is_file() and resolved.stat().st_size > 100_000:
+                with open(resolved, "rb") as f:
                     if f.read(2) == b"MZ":
-                        return candidate
+                        return resolved
         except OSError:
             continue
     return None
 
 
+def recommend_model_index(ram_gb: float) -> int:
+    best_idx = 0
+    for i, m in enumerate(MODELS_CATALOG):
+        if ram_gb >= m.get("min_ram", 0):
+            best_idx = i
+    return best_idx
+
+
+def pil_rgb_to_qpixmap(rgb_img: Image.Image) -> QPixmap:
+    rgb = rgb_img.convert("RGB")
+    w, h = rgb.size
+    buf = rgb.tobytes("raw", "RGB")
+    qimg = QImage(buf, w, h, w * 3, QImage.Format_RGB888).copy()
+    return QPixmap.fromImage(qimg)
+
+
+def pil_rgba_to_qpixmap(rgba_img: Image.Image) -> QPixmap:
+    rgba = rgba_img.convert("RGBA")
+    w, h = rgba.size
+    buf = rgba.tobytes("raw", "RGBA")
+    qimg = QImage(buf, w, h, w * 4, QImage.Format_RGBA8888).copy()
+    return QPixmap.fromImage(qimg)
+
+
+# --- CLEAN VECTOR ICONS (ZERO EMOJIS) ---
 def create_imikeep_icon(size: int = 64) -> QIcon:
+    """Creative AI image & visual design studio emblem (art frame + mountain horizon + generative sparkle)."""
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
 
-    bg_grad = QLinearGradient(0, 0, size, size)
-    bg_grad.setColorAt(0.0, QColor("#0f172a"))
-    bg_grad.setColorAt(1.0, QColor("#1e1b4b"))
+    w, h = float(size), float(size)
+    bg_grad = QLinearGradient(0, 0, w, h)
+    bg_grad.setColorAt(0.0, QColor("#4f46e5"))
+    bg_grad.setColorAt(0.55, QColor("#7c3aed"))
+    bg_grad.setColorAt(1.0, QColor("#06b6d4"))
     p.setBrush(QBrush(bg_grad))
     p.setPen(Qt.NoPen)
-    p.drawRoundedRect(0, 0, size, size, size * 0.24, size * 0.24)
+    p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), w * 0.24, h * 0.24)
 
-    shield = QPainterPath()
-    w, h = float(size), float(size)
-    shield.moveTo(w * 0.50, h * 0.16)
-    shield.lineTo(w * 0.80, h * 0.28)
-    shield.lineTo(w * 0.80, h * 0.52)
-    shield.quadTo(w * 0.80, h * 0.74, w * 0.50, h * 0.86)
-    shield.quadTo(w * 0.20, h * 0.74, w * 0.20, h * 0.52)
-    shield.lineTo(w * 0.20, h * 0.28)
-    shield.closeSubpath()
+    # Inner studio artboard frame
+    pad = w * 0.17
+    frame_rect = QRectF(pad, pad, w - 2 * pad, h - 2 * pad)
+    p.setBrush(QBrush(QColor(15, 23, 42, 175)))
+    p.setPen(QPen(QColor(255, 255, 255, 210), max(1.5, w * 0.032)))
+    p.drawRoundedRect(frame_rect, w * 0.11, h * 0.11)
 
-    sh_grad = QLinearGradient(0, 0, size, size)
-    sh_grad.setColorAt(0.0, QColor("#10b981"))
-    sh_grad.setColorAt(1.0, QColor("#06b6d4"))
-    p.setBrush(QBrush(sh_grad))
-    p.setPen(QPen(QColor("#6ee7b7"), max(1.5, size * 0.03)))
-    p.drawPath(shield)
+    # Stylized landscape / composition ridges inside frame
+    ridge = QPainterPath()
+    ridge.moveTo(frame_rect.left() + w * 0.04, frame_rect.bottom() - h * 0.04)
+    ridge.lineTo(frame_rect.left() + w * 0.23, frame_rect.center().y() + h * 0.02)
+    ridge.lineTo(frame_rect.center().x() + w * 0.02, frame_rect.bottom() - h * 0.11)
+    ridge.lineTo(frame_rect.right() - w * 0.16, frame_rect.center().y() - h * 0.03)
+    ridge.lineTo(frame_rect.right() - w * 0.04, frame_rect.bottom() - h * 0.04)
+    ridge.closeSubpath()
 
-    p.setBrush(QBrush(QColor("#0f172a")))
-    p.setPen(QPen(QColor("#ecfdf5"), max(1.5, size * 0.035)))
-    r = w * 0.16
-    p.drawEllipse(QRectF(w * 0.50 - r, h * 0.49 - r, r * 2, r * 2))
-
-    p.setBrush(QBrush(QColor("#38bdf8")))
+    ridge_grad = QLinearGradient(0, frame_rect.center().y(), 0, frame_rect.bottom())
+    ridge_grad.setColorAt(0.0, QColor("#38bdf8"))
+    ridge_grad.setColorAt(1.0, QColor("#818cf8"))
+    p.setBrush(QBrush(ridge_grad))
     p.setPen(Qt.NoPen)
-    r2 = w * 0.065
-    p.drawEllipse(QRectF(w * 0.50 - r2, h * 0.49 - r2, r2 * 2, r2 * 2))
+    p.drawPath(ridge)
+
+    # Generative 4-point AI star in upper-left of frame
+    sx = frame_rect.left() + w * 0.20
+    sy = frame_rect.top() + h * 0.20
+    sr = w * 0.095
+    ir = sr * 0.34
+    star = QPainterPath()
+    star.moveTo(sx, sy - sr)
+    star.lineTo(sx + ir, sy - ir)
+    star.lineTo(sx + sr, sy)
+    star.lineTo(sx + ir, sy + ir)
+    star.lineTo(sx, sy + sr)
+    star.lineTo(sx - ir, sy + ir)
+    star.lineTo(sx - sr, sy)
+    star.lineTo(sx - ir, sy - ir)
+    star.closeSubpath()
+    p.setBrush(QBrush(QColor("#fde047")))
+    p.drawPath(star)
+
     p.end()
     return QIcon(pix)
 
 
-def create_swatch_icon(c1: str, c2: str, size: int = 18) -> QIcon:
+def create_ui_icon(kind: str, color_hex: str = "#e2e8f0", size: int = 18) -> QIcon:
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color_hex), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    w, h = float(size), float(size)
+
+    if kind == "studio":
+        p.drawRoundedRect(QRectF(2.5, 2.5, w - 5, h - 5), 3.5, 3.5)
+        p.drawLine(QPointF(w * 0.5, h * 0.28), QPointF(w * 0.5, h * 0.72))
+        p.drawLine(QPointF(w * 0.28, h * 0.5), QPointF(w * 0.72, h * 0.5))
+    elif kind == "tone":
+        for idx, rx in enumerate((0.28, 0.50, 0.72)):
+            x = w * rx
+            p.drawLine(QPointF(x, 2.5), QPointF(x, h - 2.5))
+            cy = h * (0.35 if idx == 0 else (0.68 if idx == 1 else 0.45))
+            p.setBrush(QBrush(QColor(color_hex)))
+            p.drawEllipse(QPointF(x, cy), 2.1, 2.1)
+            p.setBrush(Qt.NoBrush)
+    elif kind == "cutout":
+        p.drawRect(QRectF(3.5, 3.5, w - 7, h - 7))
+        p.drawLine(QPointF(2.0, 6.0), QPointF(6.0, 6.0))
+        p.drawLine(QPointF(w - 6.0, h - 6.0), QPointF(w - 2.0, h - 6.0))
+    elif kind == "settings":
+        p.drawEllipse(QPointF(w * 0.5, h * 0.5), w * 0.22, h * 0.22)
+        for deg in range(0, 360, 45):
+            rad = np.deg2rad(deg)
+            p.drawLine(
+                QPointF(w * 0.5 + np.cos(rad) * w * 0.29, h * 0.5 + np.sin(rad) * h * 0.29),
+                QPointF(w * 0.5 + np.cos(rad) * w * 0.40, h * 0.5 + np.sin(rad) * h * 0.40),
+            )
+    elif kind == "open":
+        p.drawRoundedRect(QRectF(2.5, 4.0, w - 5, h - 6.5), 2.5, 2.5)
+        p.drawLine(QPointF(2.5, 7.0), QPointF(w - 2.5, 7.0))
+    elif kind == "undo":
+        p.drawArc(QRectF(4.0, 5.0, w - 7.5, h - 8.5), 0 * 16, 195 * 16)
+        p.drawLine(QPointF(4.0, 9.0), QPointF(2.2, 6.5))
+        p.drawLine(QPointF(4.0, 9.0), QPointF(6.8, 7.2))
+    elif kind == "redo":
+        p.drawArc(QRectF(3.5, 5.0, w - 7.5, h - 8.5), -15 * 16, 195 * 16)
+        p.drawLine(QPointF(w - 4.0, 9.0), QPointF(w - 2.2, 6.5))
+        p.drawLine(QPointF(w - 4.0, 9.0), QPointF(w - 6.8, 7.2))
+    elif kind == "split":
+        p.drawRoundedRect(QRectF(2.5, 3.0, w - 5, h - 6), 2.5, 2.5)
+        p.drawLine(QPointF(w * 0.5, 2.0), QPointF(w * 0.5, h - 2.0))
+    elif kind == "eye":
+        path = QPainterPath()
+        path.moveTo(2.0, h * 0.5)
+        path.quadTo(w * 0.5, 2.5, w - 2.0, h * 0.5)
+        path.quadTo(w * 0.5, h - 2.5, 2.0, h * 0.5)
+        p.drawPath(path)
+        p.drawEllipse(QPointF(w * 0.5, h * 0.5), 2.1, 2.1)
+    elif kind == "brush":
+        p.drawLine(QPointF(4.0, h - 4.0), QPointF(w - 4.0, 4.0))
+        p.drawEllipse(QPointF(w - 4.5, 4.5), 2.3, 2.3)
+    elif kind == "crop":
+        p.drawLine(QPointF(5.0, 2.0), QPointF(5.0, h - 5.0))
+        p.drawLine(QPointF(5.0, h - 5.0), QPointF(w - 2.0, h - 5.0))
+        p.drawLine(QPointF(2.0, 5.0), QPointF(w - 5.0, 5.0))
+        p.drawLine(QPointF(w - 5.0, 5.0), QPointF(w - 5.0, h - 2.0))
+
+    p.end()
+    return QIcon(pix)
+
+
+def create_swatch_icon(c1: str, c2: str, size: int = 16) -> QIcon:
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
@@ -215,49 +503,10 @@ def create_swatch_icon(c1: str, c2: str, size: int = 18) -> QIcon:
     grad.setColorAt(0.0, QColor(c1))
     grad.setColorAt(1.0, QColor(c2))
     p.setBrush(QBrush(grad))
-    p.setPen(QPen(QColor("#94a3b8"), 1.2))
-    p.drawRoundedRect(1, 1, size - 2, size - 2, 5, 5)
+    p.setPen(QPen(QColor("#64748b"), 1.2))
+    p.drawRoundedRect(1, 1, size - 2, size - 2, 4, 4)
     p.end()
     return QIcon(pix)
-
-
-def create_builtin_sample_portrait() -> str:
-    """Generates a clean built-in sample portrait in session storage for 1-click onboarding."""
-    SESSION_DIR.mkdir(parents=True, exist_ok=True)
-    sample_path = SESSION_DIR / "sample_studio_portrait.png"
-    if sample_path.exists():
-        return str(sample_path.resolve())
-
-    w, h = 640, 800
-    img = Image.new("RGB", (w, h), "#1e293b")
-    draw = ImageDraw.Draw(img)
-
-    for y in range(h):
-        t = y / float(h)
-        r = int(28 + 24 * (1 - t))
-        g = int(42 + 34 * (1 - t))
-        b = int(64 + 42 * (1 - t))
-        draw.line([(0, y), (w, y)], fill=(r, g, b))
-
-    draw.ellipse([90, 60, 550, 520], fill=(45, 68, 96))
-    draw.pieslice([120, 470, 520, 960], start=180, end=360, fill=(24, 32, 46))
-    draw.polygon([(275, 480), (365, 480), (320, 630)], fill=(235, 240, 245))
-    draw.rectangle([282, 395, 358, 505], fill=(214, 165, 134))
-    draw.ellipse([215, 155, 425, 415], fill=(28, 24, 26))
-    draw.ellipse([235, 185, 405, 410], fill=(228, 178, 146))
-    draw.pieslice([230, 165, 410, 310], start=180, end=360, fill=(24, 20, 22))
-    draw.arc([262, 262, 304, 282], start=190, end=350, fill=(35, 28, 28), width=4)
-    draw.arc([336, 262, 378, 282], start=190, end=350, fill=(35, 28, 28), width=4)
-    draw.ellipse([272, 278, 294, 294], fill=(38, 30, 30))
-    draw.ellipse([346, 278, 368, 294], fill=(38, 30, 30))
-    draw.ellipse([277, 281, 283, 287], fill=(255, 255, 255))
-    draw.ellipse([351, 281, 357, 287], fill=(255, 255, 255))
-    draw.arc([308, 305, 332, 336], start=10, end=170, fill=(184, 132, 104), width=3)
-    draw.arc([292, 342, 348, 372], start=15, end=165, fill=(168, 92, 88), width=4)
-
-    img = img.filter(ImageFilter.GaussianBlur(radius=0.6))
-    img.save(sample_path)
-    return str(sample_path.resolve())
 
 
 def detect_hardware():
@@ -272,99 +521,302 @@ def detect_hardware():
         if gpus:
             gpu_name = " + ".join(gpus)
     except Exception:
-        pass
+        try:
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name"],
+                text=True, stderr=subprocess.DEVNULL
+            )
+            gpus = [line.strip() for line in out.splitlines() if line.strip()]
+            if gpus:
+                gpu_name = " + ".join(gpus)
+        except Exception:
+            pass
     return ram_gb, gpu_name
+
+
+def _find_matching_local_file(role: str, expected_filename: str, match_tokens: list[str]) -> Path | None:
+    exact = MODELS_DIR / expected_filename
+    if exact.exists() and exact.is_file() and exact.stat().st_size > 1024:
+        return exact
+    if not MODELS_DIR.exists():
+        return None
+    for p in MODELS_DIR.rglob("*"):
+        if not p.is_file() or p.stat().st_size <= 1024:
+            continue
+        low = p.name.lower()
+        if match_tokens and all(tok.lower() in low for tok in match_tokens):
+            return p
+    return None
 
 
 def get_model_paths(model_info: dict) -> dict:
     paths = {}
     for f in model_info.get("files", []):
-        paths[f["role"]] = MODELS_DIR / f["filename"]
+        matched = _find_matching_local_file(f["role"], f["filename"], f.get("match_tokens", []))
+        paths[f["role"]] = matched if matched is not None else (MODELS_DIR / f["filename"])
     return paths
 
 
 def is_model_installed(model_info: dict) -> bool:
     if not model_info.get("files"):
         return True
-    return all(p.exists() and p.stat().st_size > 1024 for p in get_model_paths(model_info).values())
+    return all(p.exists() and p.is_file() and p.stat().st_size > 1024 for p in get_model_paths(model_info).values())
 
 
-def detect_face_mask(image_path: str) -> Image.Image:
-    img_bgr = cv2.imread(image_path)
+def _refine_alpha_edges(img_bgr: np.ndarray, alpha_u8: np.ndarray) -> np.ndarray:
     h, w = img_bgr.shape[:2]
-    mask = np.zeros((h, w), dtype=np.uint8)
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40))
-
-    for (x, y, fw, fh) in faces:
-        cx, cy = x + fw // 2, y + fh // 2
-        axes = (int(fw * 0.55), int(fh * 0.68))
-        cv2.ellipse(mask, (cx, cy), axes, 0, 0, 360, 255, -1)
-
-    return Image.fromarray(mask, mode="L").filter(ImageFilter.GaussianBlur(radius=18))
+    blurred_alpha = cv2.GaussianBlur(alpha_u8, (5, 5), 0)
+    sure_fg = (alpha_u8 > 210).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    sure_fg = cv2.morphologyEx(sure_fg, cv2.MORPH_CLOSE, kernel)
+    combined = np.maximum(blurred_alpha, sure_fg)
+    refined = cv2.bilateralFilter(combined, d=7, sigmaColor=35, sigmaSpace=7)
+    refined = np.where(refined > 225, 255, np.where(refined < 22, 0, refined)).astype(np.uint8)
+    return cv2.resize(refined, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-def extract_accurate_subject_alpha(image_path: str) -> Image.Image:
+def _grow_connected_brush_regions(small_bgr: np.ndarray, small_scribble: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """
-    Uses MediaPipe Selfie Segmentation (if available) or OpenCV GrabCut initialized
-    from face/torso detection so the person stays razor-sharp and never blurs.
+    Object-aware region expansion from user brush strokes:
+    When a user touches part of an object with Keep (255) or Remove (0),
+    flood-expands in CIELAB perceptual color space to capture the connected object & adjacent similar parts.
+    """
+    sh, sw = small_bgr.shape[:2]
+    lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB)
+    keep_region = (small_scribble > 200).astype(np.uint8)
+    erase_region = (small_scribble < 55).astype(np.uint8)
+
+    def expand_seed_mask(seed_bin: np.ndarray) -> np.ndarray:
+        if not np.any(seed_bin):
+            return seed_bin
+        expanded = seed_bin.copy()
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(seed_bin)
+        ff_mask = np.zeros((sh + 2, sw + 2), dtype=np.uint8)
+        for lbl_idx in range(1, num_labels):
+            ys, xs = np.where(labels == lbl_idx)
+            if len(xs) == 0:
+                continue
+            step = max(1, len(xs) // 6)
+            for k in range(0, len(xs), step):
+                sx, sy = int(xs[k]), int(ys[k])
+                ff_mask.fill(0)
+                cv2.floodFill(
+                    lab,
+                    ff_mask,
+                    (sx, sy),
+                    newVal=(0, 0, 0),
+                    loDiff=(14, 12, 12),
+                    upDiff=(14, 12, 12),
+                    flags=4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE,
+                )
+                grown = (ff_mask[1:-1, 1:-1] > 0).astype(np.uint8)
+                if np.sum(grown) < (sh * sw * 0.65):
+                    expanded = np.maximum(expanded, grown)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        expanded = cv2.morphologyEx(expanded, cv2.MORPH_CLOSE, kernel)
+        return expanded
+
+    keep_expanded = expand_seed_mask(keep_region)
+    erase_expanded = expand_seed_mask(erase_region)
+    keep_expanded[erase_region > 0] = 0
+    erase_expanded[keep_region > 0] = 0
+    return keep_expanded, erase_expanded
+
+
+def extract_accurate_subject_alpha(image_path: str, user_scribble_mask: np.ndarray | None = None) -> Image.Image:
+    """
+    Object-aware subject & background segmentation:
+    - Without brush strokes: uses MediaPipe SelfieSegmentation (if available) or GrabCut + face/saliency prior.
+    - With brush strokes: detects the brushed object and expands to connected/related object regions.
     """
     img_bgr = cv2.imread(image_path)
+    if img_bgr is None:
+        with Image.open(image_path) as im:
+            img_bgr = cv2.cvtColor(np.asarray(im.convert("RGB")), cv2.COLOR_RGB2BGR)
     h, w = img_bgr.shape[:2]
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
-    try:
-        import mediapipe as mp
-        if hasattr(mp, "solutions") and hasattr(mp.solutions, "selfie_segmentation"):
-            with mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=1) as seg:
-                res = seg.process(img_rgb)
-                if res.segmentation_mask is not None:
-                    alpha = np.clip(res.segmentation_mask * 255.0, 0, 255).astype(np.uint8)
-                    alpha = cv2.GaussianBlur(alpha, (7, 7), 0)
-                    return Image.fromarray(alpha, mode="L")
-    except Exception:
-        pass
+    if user_scribble_mask is None:
+        try:
+            import mediapipe as mp
+            if hasattr(mp, "solutions") and hasattr(mp.solutions, "selfie_segmentation"):
+                with mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=1) as seg:
+                    res = seg.process(img_rgb)
+                    if res.segmentation_mask is not None:
+                        alpha = np.clip(res.segmentation_mask * 255.0, 0, 255).astype(np.uint8)
+                        alpha = _refine_alpha_edges(img_bgr, alpha)
+                        return Image.fromarray(alpha, mode="L")
+        except Exception:
+            pass
 
-    scale = min(1.0, 480.0 / max(w, h))
-    small_bgr = cv2.resize(img_bgr, (max(32, int(w * scale)), max(32, int(h * scale))), interpolation=cv2.INTER_AREA)
-    sh, sw = small_bgr.shape[:2]
+    scale = min(1.0, 560.0 / max(w, h))
+    sw, sh = max(32, int(w * scale)), max(32, int(h * scale))
+    small_bgr = cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
 
     gc_mask = np.full((sh, sw), cv2.GC_PR_BGD, dtype=np.uint8)
-    border_x = max(4, int(sw * 0.06))
-    border_y = max(4, int(sh * 0.06))
+    border_x = max(4, int(sw * 0.04))
+    border_y = max(4, int(sh * 0.04))
     gc_mask[:border_y, :] = cv2.GC_BGD
     gc_mask[:, :border_x] = cv2.GC_BGD
     gc_mask[:, sw - border_x:] = cv2.GC_BGD
 
     gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24))
+    faces = []
+    try:
+        if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+            xml_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+            if Path(xml_path).exists():
+                cascade = cv2.CascadeClassifier(xml_path)
+                if not cascade.empty():
+                    faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40))
+    except Exception:
+        faces = []
 
     if len(faces) > 0:
         for (fx, fy, fw, fh) in faces:
             cx, cy = fx + fw // 2, fy + fh // 2
-            cv2.ellipse(gc_mask, (cx, cy), (int(fw * 0.85), int(fh * 1.05)), 0, 0, 360, cv2.GC_PR_FGD, -1)
-            cv2.ellipse(gc_mask, (cx, min(sh - 1, cy + int(fh * 1.8))), (int(fw * 1.8), int(fh * 1.7)), 0, 0, 360, cv2.GC_PR_FGD, -1)
-            cv2.ellipse(gc_mask, (cx, cy), (int(fw * 0.42), int(fh * 0.52)), 0, 0, 360, cv2.GC_FGD, -1)
+            cv2.ellipse(gc_mask, (cx, cy), (int(fw * 1.05), int(fh * 1.25)), 0, 0, 360, cv2.GC_PR_FGD, -1)
+            cv2.ellipse(gc_mask, (cx, min(sh - 1, cy + int(fh * 2.2))), (int(fw * 2.3), int(fh * 2.4)), 0, 0, 360, cv2.GC_PR_FGD, -1)
+            cv2.ellipse(gc_mask, (cx, cy), (int(fw * 0.48), int(fh * 0.58)), 0, 0, 360, cv2.GC_FGD, -1)
+            cv2.ellipse(gc_mask, (cx, min(sh - 1, cy + int(fh * 1.35))), (int(fw * 0.85), int(fh * 0.75)), 0, 0, 360, cv2.GC_FGD, -1)
     else:
-        cv2.ellipse(gc_mask, (sw // 2, int(sh * 0.55)), (int(sw * 0.30), int(sh * 0.40)), 0, 0, 360, cv2.GC_PR_FGD, -1)
-        cv2.ellipse(gc_mask, (sw // 2, int(sh * 0.50)), (int(sw * 0.14), int(sh * 0.20)), 0, 0, 360, cv2.GC_FGD, -1)
+        cv2.ellipse(gc_mask, (sw // 2, int(sh * 0.54)), (int(sw * 0.36), int(sh * 0.44)), 0, 0, 360, cv2.GC_PR_FGD, -1)
+        cv2.ellipse(gc_mask, (sw // 2, int(sh * 0.52)), (int(sw * 0.16), int(sh * 0.24)), 0, 0, 360, cv2.GC_FGD, -1)
+
+    small_scribble = None
+    keep_expanded = None
+    erase_expanded = None
+    if user_scribble_mask is not None:
+        small_scribble = cv2.resize(user_scribble_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
+        keep_expanded, erase_expanded = _grow_connected_brush_regions(small_bgr, small_scribble)
+
+        has_keep = np.any(small_scribble > 200)
+        has_erase = np.any(small_scribble < 55)
+        if has_erase and not has_keep:
+            gc_mask[:, :] = cv2.GC_PR_FGD
+            gc_mask[erase_expanded > 0] = cv2.GC_PR_BGD
+            gc_mask[small_scribble < 55] = cv2.GC_BGD
+        else:
+            gc_mask[keep_expanded > 0] = cv2.GC_PR_FGD
+            gc_mask[erase_expanded > 0] = cv2.GC_PR_BGD
+            gc_mask[small_scribble > 200] = cv2.GC_FGD
+            gc_mask[small_scribble < 55] = cv2.GC_BGD
 
     bgd_model = np.zeros((1, 65), np.float64)
     fgd_model = np.zeros((1, 65), np.float64)
     try:
-        cv2.grabCut(small_bgr, gc_mask, None, bgd_model, fgd_model, 4, cv2.GC_INIT_WITH_MASK)
+        cv2.grabCut(small_bgr, gc_mask, None, bgd_model, fgd_model, 7, cv2.GC_INIT_WITH_MASK)
         fg_binary = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
     except Exception:
         fg_binary = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
 
+    if small_scribble is not None:
+        if keep_expanded is not None:
+            fg_binary[keep_expanded > 0] = 255
+        if erase_expanded is not None:
+            fg_binary[erase_expanded > 0] = 0
+        fg_binary[small_scribble > 200] = 255
+        fg_binary[small_scribble < 55] = 0
+    else:
+        contours, _ = cv2.findContours(fg_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        filled = np.zeros_like(fg_binary)
+        if contours:
+            max_area = max(cv2.contourArea(c) for c in contours)
+            for c in contours:
+                if cv2.contourArea(c) >= max_area * 0.08:
+                    cv2.drawContours(filled, [c], -1, 255, thickness=cv2.FILLED)
+            fg_binary = filled
+
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     fg_binary = cv2.morphologyEx(fg_binary, cv2.MORPH_CLOSE, kernel)
-    fg_binary = cv2.morphologyEx(fg_binary, cv2.MORPH_OPEN, kernel)
     alpha_full = cv2.resize(fg_binary, (w, h), interpolation=cv2.INTER_LINEAR)
-    alpha_full = cv2.GaussianBlur(alpha_full, (11, 11), 0)
+    alpha_full = _refine_alpha_edges(img_bgr, alpha_full)
+
+    if user_scribble_mask is not None:
+        alpha_full[user_scribble_mask > 200] = 255
+        alpha_full[user_scribble_mask < 55] = 0
+
     return Image.fromarray(alpha_full, mode="L")
+
+
+def expand_transparent_canvas(img: Image.Image, crop_box: tuple[int, int, int, int], fill_transparent: bool) -> Image.Image:
+    """
+    Crops or expands an RGBA image to crop_box = (left, top, right, bottom).
+    When fill_transparent=True and the box extends outside the original bounds,
+    performs content-aware Telea outpainting + smooth boundary blending to fill empty regions.
+    """
+    left, top, right, bottom = crop_box
+    new_w = max(16, right - left)
+    new_h = max(16, bottom - top)
+
+    src_rgba = img.convert("RGBA")
+    canvas = Image.new("RGBA", (new_w, new_h), (0, 0, 0, 0))
+    canvas.paste(src_rgba, (-left, -top))
+
+    if not fill_transparent:
+        return canvas
+
+    alpha_np = np.asarray(canvas.split()[3], dtype=np.uint8)
+    hole_mask = (alpha_np < 250).astype(np.uint8) * 255
+    if not np.any(hole_mask):
+        return canvas
+
+    rgb_np = np.asarray(canvas.convert("RGB"), dtype=np.uint8)
+    valid_mask = (alpha_np >= 250).astype(np.uint8)
+
+    inpainted = cv2.inpaint(rgb_np, hole_mask, inpaintRadius=14, flags=cv2.INPAINT_TELEA)
+
+    dist = cv2.distanceTransform(hole_mask, cv2.DIST_L2, 5)
+    soft_inpaint = cv2.GaussianBlur(inpainted, (21, 21), 0)
+    blend_w = np.clip((dist - 12.0) / 48.0, 0.0, 0.72)[..., None].astype(np.float32)
+    blended = (inpainted.astype(np.float32) * (1.0 - blend_w) + soft_inpaint.astype(np.float32) * blend_w).astype(np.uint8)
+
+    final_rgb = np.where(valid_mask[..., None] > 0, rgb_np, blended)
+    out = Image.fromarray(final_rgb, mode="RGB").convert("RGBA")
+    return out
+
+
+def apply_color_filter(rgb: Image.Image, filter_name: str) -> Image.Image:
+    if not filter_name or filter_name in ("Original", "None (Original)"):
+        return rgb.convert("RGB")
+
+    arr = np.asarray(rgb.convert("RGB"), dtype=np.float32)
+
+    if filter_name == "Kodak Portra":
+        arr = arr * 0.94 + 10.0
+        arr[..., 0] *= 1.08
+        arr[..., 1] *= 1.02
+        arr[..., 2] *= 0.91
+    elif filter_name == "Fuji Velvia":
+        rgb_enh = ImageEnhance.Color(rgb.convert("RGB")).enhance(1.42)
+        rgb_enh = ImageEnhance.Contrast(rgb_enh).enhance(1.18)
+        arr = np.asarray(rgb_enh, dtype=np.float32)
+        arr[..., 2] *= 1.06
+    elif filter_name == "Teal & Orange":
+        lum = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
+        hi = np.clip((lum - 0.45) * 1.8, 0.0, 1.0)
+        sh = np.clip((0.55 - lum) * 1.8, 0.0, 1.0)
+        arr[..., 0] += hi * 28.0 - sh * 20.0
+        arr[..., 1] += sh * 10.0
+        arr[..., 2] += sh * 30.0 - hi * 24.0
+    elif filter_name == "Noir B&W":
+        lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        lum = ((lum - 128.0) * 1.30) + 122.0
+        arr = np.stack([lum, lum, lum], axis=-1)
+    elif filter_name == "Golden Hour":
+        arr[..., 0] = arr[..., 0] * 1.16 + 10.0
+        arr[..., 1] = arr[..., 1] * 1.05 + 4.0
+        arr[..., 2] = arr[..., 2] * 0.80
+    elif filter_name == "Nordic Matte":
+        rgb_enh = ImageEnhance.Color(rgb.convert("RGB")).enhance(0.72)
+        arr = np.asarray(rgb_enh, dtype=np.float32) * 0.88 + 22.0
+        arr[..., 2] *= 1.09
+    elif filter_name == "Cyber Tokyo":
+        arr[..., 0] *= 1.10
+        arr[..., 1] *= 0.88
+        arr[..., 2] = arr[..., 2] * 1.24 + 14.0
+
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
 
 
 def apply_tone_adjustments(
@@ -373,40 +825,54 @@ def apply_tone_adjustments(
     contrast: float = 0.0,
     highlights: float = 0.0,
     shadows: float = 0.0,
+    whites: float = 0.0,
+    blacks: float = 0.0,
     warmth: float = 0.0,
     tint: float = 0.0,
     vibrance: float = 0.0,
+    saturation: float = 0.0,
+    clarity: float = 0.0,
     sharpness: float = 0.0,
     vignette: float = 0.0,
+    filter_name: str = "Original",
 ) -> Image.Image:
-    """Fast non-destructive 9-parameter tone & color grading pipeline (<35 ms)."""
     has_alpha = img.mode == "RGBA"
     alpha_band = img.split()[3] if has_alpha else None
-    rgb = img.convert("RGB")
+    rgb = apply_color_filter(img.convert("RGB"), filter_name)
 
     if abs(exposure) > 0.01:
         rgb = ImageEnhance.Brightness(rgb).enhance(1.0 + exposure * 0.45)
     if abs(contrast) > 0.01:
         rgb = ImageEnhance.Contrast(rgb).enhance(1.0 + contrast * 0.45)
-    if abs(vibrance) > 0.01:
-        rgb = ImageEnhance.Color(rgb).enhance(1.0 + vibrance * 0.60)
+    if abs(saturation) > 0.01:
+        rgb = ImageEnhance.Color(rgb).enhance(1.0 + saturation * 0.70)
     if abs(sharpness) > 0.01:
-        factor = 1.0 + sharpness * 1.25 if sharpness > 0 else max(0.1, 1.0 + sharpness * 0.85)
+        factor = 1.0 + sharpness * 1.35 if sharpness > 0 else max(0.1, 1.0 + sharpness * 0.85)
         rgb = ImageEnhance.Sharpness(rgb).enhance(factor)
+    if abs(clarity) > 0.01 and clarity > 0:
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=2.2, percent=int(clarity * 95), threshold=4))
 
     arr = np.asarray(rgb, dtype=np.float32)
 
-    # Highlights & Shadows tonal curve
-    if abs(highlights) > 0.01 or abs(shadows) > 0.01:
+    if abs(vibrance) > 0.01:
+        mx = np.max(arr, axis=-1, keepdims=True)
+        mn = np.min(arr, axis=-1, keepdims=True)
+        sat_est = (mx - mn) / 255.0
+        lum_px = np.mean(arr, axis=-1, keepdims=True)
+        boost = (1.0 - sat_est) * (vibrance * 0.75)
+        arr = lum_px + (arr - lum_px) * (1.0 + boost)
+
+    if any(abs(v) > 0.01 for v in (highlights, shadows, whites, blacks)):
         lum = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
         if abs(highlights) > 0.01:
-            hi_mask = np.clip((lum - 0.5) * 2.0, 0.0, 1.0)[..., None]
-            arr += hi_mask * (highlights * 58.0)
+            arr += np.clip((lum - 0.50) * 2.0, 0.0, 1.0)[..., None] * (highlights * 55.0)
         if abs(shadows) > 0.01:
-            sh_mask = np.clip((0.5 - lum) * 2.0, 0.0, 1.0)[..., None]
-            arr += sh_mask * (shadows * 58.0)
+            arr += np.clip((0.50 - lum) * 2.0, 0.0, 1.0)[..., None] * (shadows * 55.0)
+        if abs(whites) > 0.01:
+            arr += np.clip((lum - 0.75) * 4.0, 0.0, 1.0)[..., None] * (whites * 50.0)
+        if abs(blacks) > 0.01:
+            arr += np.clip((0.25 - lum) * 4.0, 0.0, 1.0)[..., None] * (blacks * 50.0)
 
-    # Warmth (Blue <-> Yellow/Amber) & Tint (Green <-> Magenta)
     if abs(warmth) > 0.01:
         arr[..., 0] *= (1.0 + 0.18 * warmth)
         arr[..., 1] *= (1.0 + 0.05 * warmth)
@@ -416,7 +882,6 @@ def apply_tone_adjustments(
         arr[..., 1] *= (1.0 - 0.14 * tint)
         arr[..., 2] *= (1.0 + 0.10 * tint)
 
-    # Studio Vignette
     if vignette > 0.01:
         h, w = arr.shape[:2]
         y = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
@@ -435,21 +900,25 @@ def apply_tone_adjustments(
     return rgb.convert("RGBA")
 
 
+class NoWheelSlider(QSlider):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class GradientSlider(QSlider):
-    """
-    Custom color-graded slider that visually reflects the parameter's effect
-    (e.g., Blue -> Yellow/Brown for Warmth, Green -> Magenta for Tint) and
-    resets back to 0 when double-clicked!
-    """
     doubleClicked = Signal()
 
     def __init__(self, stops: list[tuple[float, str]], default_val: int = 0, parent=None):
         super().__init__(Qt.Horizontal, parent)
         self.stops = stops
         self.default_val = default_val
-        self.setFixedHeight(22)
+        self.setFixedHeight(20)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Drag to adjust • Double-click bar to reset this slider")
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setToolTip("Drag to adjust | Double-click bar to reset")
+
+    def wheelEvent(self, event):
+        event.ignore()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -463,8 +932,8 @@ class GradientSlider(QSlider):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
 
-        margin = 9
-        track_h = 8
+        margin = 8
+        track_h = 7
         track_y = (self.height() - track_h) / 2.0
         track_w = max(10.0, self.width() - margin * 2)
         track_rect = QRectF(margin, track_y, track_w, track_h)
@@ -474,37 +943,90 @@ class GradientSlider(QSlider):
             grad.setColorAt(pos, QColor(hex_col))
 
         p.setBrush(QBrush(grad))
-        p.setPen(QPen(QColor(255, 255, 255, 55), 1.0))
-        p.drawRoundedRect(track_rect, 4.0, 4.0)
+        p.setPen(QPen(QColor(128, 128, 128, 80), 1.0))
+        p.drawRoundedRect(track_rect, 3.5, 3.5)
 
-        # Center tick mark if range spans negative to positive
         span = max(1, self.maximum() - self.minimum())
         if self.minimum() < 0 < self.maximum():
             zero_ratio = (0 - self.minimum()) / float(span)
             zx = margin + zero_ratio * track_w
-            p.setPen(QPen(QColor(255, 255, 255, 160), 1.5))
+            p.setPen(QPen(QColor(255, 255, 255, 180), 1.5))
             p.drawLine(int(zx), int(track_y - 2), int(zx), int(track_y + track_h + 2))
 
-        # Thumb handle
         val_ratio = (self.value() - self.minimum()) / float(span)
         hx = margin + val_ratio * track_w
         hy = self.height() / 2.0
 
         p.setBrush(QBrush(QColor("#ffffff")))
-        p.setPen(QPen(QColor("#10b981"), 2.4))
-        p.drawEllipse(QRectF(hx - 7.5, hy - 7.5, 15.0, 15.0))
+        p.setPen(QPen(QColor("#4f46e5"), 2.2))
+        p.drawEllipse(QRectF(hx - 7.0, hy - 7.0, 14.0, 14.0))
         p.end()
 
 
+class FilterCardButton(QToolButton):
+    def __init__(self, label_text: str, parent=None):
+        super().__init__(parent)
+        self.setText(label_text)
+        self.setCheckable(True)
+        self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        self.setIconSize(QSize(78, 52))
+        self.setFixedSize(90, 82)
+        self.setCursor(Qt.PointingHandCursor)
+        self.apply_theme("dark")
+
+    def apply_theme(self, theme: str):
+        if theme == "white":
+            self.setStyleSheet("""
+                QToolButton {
+                    background-color: #f1f5f9;
+                    color: #1e293b;
+                    border: 1.5px solid #cbd5e1;
+                    border-radius: 9px;
+                    padding: 4px 3px 3px 3px;
+                    font-size: 10px;
+                    font-weight: 600;
+                }
+                QToolButton:hover {
+                    border: 1.5px solid #4f46e5;
+                    color: #0f172a;
+                }
+                QToolButton:checked {
+                    background-color: #e0e7ff;
+                    border: 2px solid #4f46e5;
+                    color: #1e1b4b;
+                }
+            """)
+        else:
+            self.setStyleSheet("""
+                QToolButton {
+                    background-color: #191e2b;
+                    color: #cbd5e1;
+                    border: 1.5px solid #2e374d;
+                    border-radius: 9px;
+                    padding: 4px 3px 3px 3px;
+                    font-size: 10px;
+                    font-weight: 600;
+                }
+                QToolButton:hover {
+                    border: 1.5px solid #818cf8;
+                    color: #ffffff;
+                }
+                QToolButton:checked {
+                    background-color: #1e2438;
+                    border: 2px solid #6366f1;
+                    color: #ffffff;
+                }
+            """)
+
+
 class WrappingPromptEdit(QPlainTextEdit):
-    """Adobe Express-style multi-line wrapping prompt box (Enter submits, Shift+Enter adds newline)."""
     submitRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWordWrapMode(self.wordWrapMode().WrapAtWordBoundaryOrAnywhere)
-        self.setPlaceholderText("✨ Describe an edit (e.g. 'golden sunset rim light') or type a prompt to generate a new image...")
-        self.setFixedHeight(78)
+        self.setPlaceholderText("Describe an edit (e.g. 'golden sunset rim light') or enter a prompt to generate...")
+        self.setFixedHeight(62)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
@@ -515,29 +1037,14 @@ class WrappingPromptEdit(QPlainTextEdit):
 
 
 class ToastNotification(QFrame):
-    """Non-blocking animated floating toast pill in the bottom-right corner."""
-
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setObjectName("ToastPill")
-        self.setStyleSheet("""
-            QFrame#ToastPill {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f172a, stop:1 #1e1b4b);
-                border: 1.5px solid #10b981;
-                border-radius: 11px;
-            }
-            QLabel {
-                color: #ecfdf5;
-                font-size: 12px;
-                font-weight: 600;
-                background: transparent;
-                border: none;
-            }
-        """)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 9, 14, 9)
-        self.dot = QLabel("✦")
-        self.dot.setStyleSheet("color: #34d399; font-size: 12px;")
+        lay.setContentsMargins(14, 8, 14, 8)
+        self.dot = QLabel()
+        self.dot.setFixedSize(8, 8)
+        self.dot.setStyleSheet("background-color: #6366f1; border-radius: 4px;")
         self.lbl = QLabel("")
         lay.addWidget(self.dot)
         lay.addWidget(self.lbl)
@@ -545,21 +1052,54 @@ class ToastNotification(QFrame):
         self.opacity_eff = QGraphicsOpacityEffect(self)
         self.setGraphicsEffect(self.opacity_eff)
         self.anim_op = QPropertyAnimation(self.opacity_eff, b"opacity", self)
-        self.anim_op.setDuration(220)
+        self.anim_op.setDuration(200)
         self.anim_op.setEasingCurve(QEasingCurve.OutCubic)
 
         self.hide_timer = QTimer(self)
         self.hide_timer.setSingleShot(True)
         self.hide_timer.timeout.connect(self._fade_out)
+        self.apply_theme("dark")
         self.hide()
 
-    def show_message(self, text: str, duration_ms: int = 2600):
+    def apply_theme(self, theme: str):
+        if theme == "white":
+            self.setStyleSheet("""
+                QFrame#ToastPill {
+                    background-color: #ffffff;
+                    border: 1.5px solid #4f46e5;
+                    border-radius: 10px;
+                }
+                QLabel {
+                    color: #0f172a;
+                    font-size: 12px;
+                    font-weight: 600;
+                    background: transparent;
+                    border: none;
+                }
+            """)
+        else:
+            self.setStyleSheet("""
+                QFrame#ToastPill {
+                    background-color: #131722;
+                    border: 1px solid #6366f1;
+                    border-radius: 10px;
+                }
+                QLabel {
+                    color: #f8fafc;
+                    font-size: 12px;
+                    font-weight: 600;
+                    background: transparent;
+                    border: none;
+                }
+            """)
+
+    def show_message(self, text: str, duration_ms: int = 2500):
         self.lbl.setText(text)
         self.adjustSize()
         p = self.parentWidget()
         if p:
             x = max(16, p.width() - self.width() - 28)
-            y = max(16, p.height() - self.height() - 48)
+            y = 68
             self.move(x, y)
         self.raise_()
         self.show()
@@ -597,22 +1137,45 @@ class DownloadWorker(QThread):
     def cancel(self):
         self._cancelled = True
 
+    def _resolve_repo_filename(self, api: HfApi, repo_id: str, expected_filename: str, match_tokens: list[str], cache: dict) -> str:
+        try:
+            if repo_id not in cache:
+                cache[repo_id] = api.list_repo_files(repo_id=repo_id)
+            repo_files = cache[repo_id]
+            if expected_filename in repo_files:
+                return expected_filename
+            lower_map = {f.lower(): f for f in repo_files}
+            if expected_filename.lower() in lower_map:
+                return lower_map[expected_filename.lower()]
+            if match_tokens:
+                for rf in repo_files:
+                    rlow = rf.lower()
+                    if all(tok.lower() in rlow for tok in match_tokens):
+                        return rf
+            ext = Path(expected_filename).suffix.lower()
+            for rf in repo_files:
+                if rf.lower().endswith(ext):
+                    return rf
+        except Exception:
+            pass
+        return expected_filename
+
     def run(self):
-        files = self.model_info.get("files", [])
+        files = list(self.model_info.get("files", []))
         if not files:
-            self.progress.emit(100, "Tier 1 is built-in and ready offline!")
+            self.progress.emit(100, "Built-in engine is ready offline (0 MB download).")
             self.finished.emit(True, "builtin")
             return
 
         if is_model_installed(self.model_info):
-            self.progress.emit(100, "Verified locally! All model files are already on your PC (100% offline ready).")
+            self.progress.emit(100, f"Verified locally: {self.model_info['id']} is ready offline.")
             self.finished.emit(True, str(MODELS_DIR))
             return
 
         if not has_internet_connection():
             msg = (
-                "No internet connection detected. Please turn ON your Wi-Fi to download the AI model once. "
-                "After downloading, you can turn OFF your Wi-Fi and edit images 100% locally."
+                "No internet connection detected. Connect once to download this model; "
+                "afterward you can work 100% offline."
             )
             self.progress.emit(0, msg)
             self.finished.emit(False, "offline")
@@ -621,6 +1184,8 @@ class DownloadWorker(QThread):
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
         total_files = len(files)
         worker_ref = self
+        api = HfApi()
+        repo_files_cache: dict[str, list[str]] = {}
 
         for idx, item in enumerate(files):
             if self._cancelled:
@@ -628,12 +1193,19 @@ class DownloadWorker(QThread):
                 self.finished.emit(False, "cancelled")
                 return
 
-            short_name = Path(item["filename"]).name
-            local_target = MODELS_DIR / item["filename"]
+            resolved_filename = self._resolve_repo_filename(
+                api,
+                item["repo"],
+                item["filename"],
+                item.get("match_tokens", []),
+                repo_files_cache,
+            )
+            short_name = Path(resolved_filename).name
+            local_target = MODELS_DIR / resolved_filename
             step_prefix = f"[{idx + 1}/{total_files}] {short_name}"
 
             if local_target.exists() and local_target.stat().st_size > 1024:
-                self.progress.emit(int(((idx + 1) / total_files) * 100), f"{step_prefix}: Already cached locally ✓")
+                self.progress.emit(int(((idx + 1) / total_files) * 100), f"{step_prefix}: Cached locally")
                 continue
 
             self.progress.emit(int((idx / total_files) * 100), f"Connecting: {step_prefix}...")
@@ -659,13 +1231,13 @@ class DownloadWorker(QThread):
                         speed_mb = done_mb / elapsed
                         worker_ref.progress.emit(
                             overall_pct,
-                            f"{step_prefix}: {int(file_pct * 100)}% ({done_mb:.0f}/{total_mb:.0f} MB • {speed_mb:.1f} MB/s)"
+                            f"{step_prefix}: {int(file_pct * 100)}% ({done_mb:.0f}/{total_mb:.0f} MB | {speed_mb:.1f} MB/s)"
                         )
 
             try:
                 hf_hub_download(
                     repo_id=item["repo"],
-                    filename=item["filename"],
+                    filename=resolved_filename,
                     local_dir=str(MODELS_DIR),
                     token=os.getenv("HF_TOKEN") or None,
                     tqdm_class=QtTqdm
@@ -675,40 +1247,44 @@ class DownloadWorker(QThread):
                 self.finished.emit(False, "cancelled")
                 return
             except Exception as e:
-                self.progress.emit(0, f"Download paused/failed on {short_name}: {e}")
+                self.progress.emit(0, f"Download failed on {short_name}: {e}")
                 self.finished.emit(False, str(e))
                 return
 
-        self.progress.emit(100, "Model installed locally! You can now turn off Wi-Fi and edit offline.")
+        self.progress.emit(100, f"Installed {self.model_info['id']} locally. Offline ready.")
         self.finished.emit(True, str(MODELS_DIR))
 
 
 class EditWorker(QThread):
     progress = Signal(int, str)
-    finished = Signal(str)
+    finished = Signal(str, str)  # (output_image_path, updated_cutout_rgba_path)
 
     def __init__(
         self,
         image_path: str | None,
         prompt: str,
         model_info: dict,
-        face_lock: bool,
         strength: float,
         target_size: tuple[int, int] | None = None,
-        seed: int = -1,
         quick_tool: str | None = None,
-        extra_param: str | None = None
+        extra_param: str | None = None,
+        scribble_mask: np.ndarray | None = None,
+        cutout_rgba_path: str | None = None,
+        crop_box: tuple[int, int, int, int] | None = None,
+        fill_transparent: bool = False,
     ):
         super().__init__()
         self.image_path = image_path
-        self.prompt = prompt
+        self.prompt = sanitize_prompt(prompt)
         self.model_info = model_info
-        self.face_lock = face_lock
         self.strength = strength
         self.target_size = target_size
-        self.seed = seed
         self.quick_tool = quick_tool
         self.extra_param = extra_param
+        self.scribble_mask = scribble_mask
+        self.cutout_rgba_path = cutout_rgba_path
+        self.crop_box = crop_box
+        self.fill_transparent = fill_transparent
         self._proc = None
         self._cancelled = False
 
@@ -720,6 +1296,80 @@ class EditWorker(QThread):
             except Exception:
                 pass
 
+    def _prepare_inference_image(self, image_path: str, ts: int, max_side: int = 512) -> tuple[str, int, int]:
+        """
+        Caps input dimensions before diffusion inference (<=512px max side, divisible by 16)
+        so attention and VAE memory stay safely within system RAM limits.
+        """
+        with Image.open(image_path) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            if self.target_size:
+                new_w, new_h = self.target_size
+            else:
+                scale = min(max_side / float(max(w, h)), 1.0)
+                new_w = max(64, (int(w * scale) // 16) * 16)
+                new_h = max(64, (int(h * scale) // 16) * 16)
+            resized = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            temp_input = str((SESSION_DIR / f"infer_in_{ts}.png").resolve())
+            resized.save(temp_input, "PNG")
+            return temp_input, new_w, new_h
+
+    def _run_sd_subprocess(self, cmd: list[str], base_pct: int = 30) -> tuple[bool, str]:
+        """
+        Runs sd-cli.exe / sd.exe with real-time stdout/stderr streaming so the UI
+        displays live step progress and captures any engine errors without hanging.
+        """
+        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        tail_lines: list[str] = []
+        step_re = re.compile(r"(?:step\s+|[\|\s])(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                cwd=str(BIN_DIR),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                bufsize=1,
+                shell=False,
+                creationflags=creation_flags,
+            )
+            if self._proc.stdout is not None:
+                for raw_line in self._proc.stdout:
+                    if self._cancelled:
+                        self.cancel()
+                        return False, "Cancelled by user."
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    tail_lines.append(line)
+                    if len(tail_lines) > 12:
+                        tail_lines.pop(0)
+
+                    m = step_re.search(line)
+                    if m:
+                        cur_s, tot_s = int(m.group(1)), max(1, int(m.group(2)))
+                        if 0 < cur_s <= tot_s and tot_s <= 100:
+                            pct = min(95, base_pct + int((cur_s / tot_s) * (95 - base_pct)))
+                            self.progress.emit(pct, f"Diffusion step {cur_s}/{tot_s} (running locally)...")
+                    elif "loading" in line.lower() or "vae" in line.lower() or "clip" in line.lower():
+                        self.progress.emit(base_pct, line[:95])
+
+            rc = self._proc.wait()
+            if self._cancelled:
+                return False, "Cancelled by user."
+            if rc != 0:
+                err_detail = tail_lines[-1] if tail_lines else f"Exit code {rc}"
+                return False, err_detail
+            return True, "OK"
+        except Exception as e:
+            return False, str(e)
+        finally:
+            self._proc = None
+            gc.collect()
+
     def _instant_local_edit(self, orig: Image.Image) -> Image.Image:
         edited = orig.copy().convert("RGB")
         p_lower = self.prompt.lower()
@@ -728,7 +1378,7 @@ class EditWorker(QThread):
             r = r.point(lambda i: min(255, int(i * (1 + 0.25 * self.strength))))
             b = b.point(lambda i: int(i * (1 - 0.18 * self.strength)))
             edited = Image.merge("RGB", (r, g, b))
-        elif "cool" in p_lower or "cinematic" in p_lower or "blue" in p_lower:
+        elif "cool" in p_lower or "cinematic" in p_lower or "blue" in p_lower or "cyber" in p_lower:
             r, g, b = edited.split()
             b = b.point(lambda i: min(255, int(i * (1 + 0.25 * self.strength))))
             edited = Image.merge("RGB", (r, g, b))
@@ -747,257 +1397,285 @@ class EditWorker(QThread):
             g = np.clip((0.55 - 0.30 * y + 0.15 * x) * 255, 0, 255)
             b = np.clip((0.25 + 0.20 * y) * 255, 0, 255)
         else:
-            r = np.clip((0.12 + 0.28 * x) * 255, 0, 255)
-            g = np.clip((0.35 + 0.45 * (1 - y)) * 255, 0, 255)
-            b = np.clip((0.55 + 0.35 * y) * 255, 0, 255)
+            r = np.clip((0.15 + 0.25 * x) * 255, 0, 255)
+            g = np.clip((0.22 + 0.35 * (1 - y)) * 255, 0, 255)
+            b = np.clip((0.52 + 0.35 * y) * 255, 0, 255)
         arr = np.stack([r, g, b], axis=-1).astype(np.uint8)
         return Image.fromarray(arr, mode="RGB").convert("RGBA")
 
+    def _build_backdrop_image(self, size: tuple[int, int], bg_spec: str) -> Image.Image:
+        if bg_spec.startswith("image:") and is_safe_image_path(bg_spec[6:]):
+            with Image.open(bg_spec[6:]) as bg_im:
+                return bg_im.convert("RGBA").resize(size, Image.Resampling.LANCZOS)
+        if bg_spec == "grad_indigo":
+            bg = Image.new("RGBA", size)
+            draw = ImageDraw.Draw(bg)
+            for yy in range(size[1]):
+                t = yy / max(1, size[1])
+                draw.line([(0, yy), (size[0], yy)], fill=(int(24 + 35 * t), int(22 + 30 * t), int(68 + 80 * t), 255))
+            return bg
+        if bg_spec == "grad_warm":
+            bg = Image.new("RGBA", size)
+            draw = ImageDraw.Draw(bg)
+            for yy in range(size[1]):
+                t = yy / max(1, size[1])
+                draw.line([(0, yy), (size[0], yy)], fill=(int(155 - 65 * t), int(68 - 25 * t), int(22 + 12 * t), 255))
+            return bg
+        return Image.new("RGBA", size, bg_spec)
+
+    def _build_sd_command(self, sd_exe: Path, paths: dict, out_path: str, w: int, h: int, ref_img_path: str | None = None) -> list[str]:
+        mid = self.model_info["id"]
+        is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid)
+        is_fast_distilled = ("lightning" in mid) or is_modern_dit
+
+        if is_modern_dit:
+            cmd = [str(sd_exe), "--diffusion-model", str(paths["diffusion"])]
+            if "vae" in paths:
+                cmd += ["--vae", str(paths["vae"])]
+            if "llm" in paths:
+                cmd += ["--llm", str(paths["llm"])]
+        else:
+            cmd = [str(sd_exe), "-m", str(paths["diffusion"])]
+
+        if ref_img_path:
+            if "flux" in mid or "qwen-image-edit" in mid:
+                cmd += ["-r", ref_img_path]
+            else:
+                cmd += ["-i", ref_img_path, "--strength", str(round(self.strength, 2))]
+
+        cmd += [
+            "-p", self.prompt or "studio portrait lighting, natural colors, high detail",
+            "--cfg-scale", "1.0" if is_modern_dit else "5.0",
+            "--sampling-method", "euler",
+            "--steps", "4" if is_fast_distilled else "16",
+            "-W", str(w),
+            "-H", str(h),
+            "--seed", "-1",
+            "--vae-tiling",
+            "--clip-on-cpu",
+            "--offload-to-cpu",
+            "-o", out_path,
+        ]
+        return cmd
+
     def run(self):
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = str((SESSION_DIR / f"edit_{int(time.time() * 1000)}.png").resolve())
+        ts = int(time.time() * 1000)
+        out_path = str((SESSION_DIR / f"edit_{ts}.png").resolve())
+        updated_cutout_path = self.cutout_rgba_path or ""
 
-        # --- FAST LOCAL QUICK TOOLS ---
         if self.quick_tool and self.image_path:
-            orig = Image.open(self.image_path).convert("RGBA")
+            with Image.open(self.image_path) as im:
+                orig = im.convert("RGBA")
+
             if self.quick_tool == "bokeh":
-                self.progress.emit(35, "Segmenting subject silhouette & applying natural DSLR bokeh...")
-                subject_alpha = extract_accurate_subject_alpha(self.image_path)
+                self.progress.emit(35, "Segmenting subject and applying optical bokeh...")
+                subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
                 blur_radius = max(6, min(16, int(orig.width * 0.012)))
                 blurred_bg = orig.filter(ImageFilter.GaussianBlur(radius=blur_radius))
                 final_img = Image.composite(orig, blurred_bg, subject_alpha)
-                msg = "Applied DSLR Portrait Bokeh (Subject kept sharp)."
+                updated_cutout_path = ""
+                msg = "Applied DSLR Portrait Bokeh."
             elif self.quick_tool == "remove_bg":
-                self.progress.emit(40, "Isolating subject & removing background locally...")
-                subject_alpha = extract_accurate_subject_alpha(self.image_path)
+                self.progress.emit(40, "Running object-aware edge-guided subject cutout...")
+                subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
                 final_img = orig.copy()
                 final_img.putalpha(subject_alpha)
-                msg = "Background removed! Save as PNG or pick a backdrop swatch."
+                cutout_file = str((SESSION_DIR / f"cutout_{ts}.png").resolve())
+                final_img.save(cutout_file, "PNG")
+                updated_cutout_path = cutout_file
+                msg = "Background removed. Paint with Smart Brush anytime to refine connected objects."
             elif self.quick_tool == "replace_bg":
-                self.progress.emit(45, "Compositing subject onto new studio backdrop...")
-                subject_alpha = extract_accurate_subject_alpha(self.image_path) if orig.getextrema()[3][0] == 255 else orig.split()[3]
-                fg = orig.copy()
-                fg.putalpha(subject_alpha)
-                bg_spec = self.extra_param or "#ffffff"
-                if bg_spec.startswith("image:") and Path(bg_spec[6:]).exists():
-                    bg = Image.open(bg_spec[6:]).convert("RGBA").resize(orig.size, Image.Resampling.LANCZOS)
-                elif bg_spec == "grad_emerald":
-                    bg = Image.new("RGBA", orig.size)
-                    draw = ImageDraw.Draw(bg)
-                    for yy in range(orig.height):
-                        t = yy / max(1, orig.height)
-                        draw.line([(0, yy), (orig.width, yy)], fill=(int(10 + 18 * t), int(58 + 55 * t), int(52 + 45 * t), 255))
-                elif bg_spec == "grad_sunset":
-                    bg = Image.new("RGBA", orig.size)
-                    draw = ImageDraw.Draw(bg)
-                    for yy in range(orig.height):
-                        t = yy / max(1, orig.height)
-                        draw.line([(0, yy), (orig.width, yy)], fill=(int(180 - 65 * t), int(68 - 25 * t), int(42 + 45 * t), 255))
+                self.progress.emit(45, "Compositing preserved foreground onto backdrop...")
+                if self.scribble_mask is None and self.cutout_rgba_path and Path(self.cutout_rgba_path).exists():
+                    with Image.open(self.cutout_rgba_path) as c_im:
+                        fg = c_im.convert("RGBA")
+                elif self.scribble_mask is None and orig.getextrema()[3][0] < 250:
+                    fg = orig.copy()
+                    cutout_file = str((SESSION_DIR / f"cutout_{ts}.png").resolve())
+                    fg.save(cutout_file, "PNG")
+                    updated_cutout_path = cutout_file
                 else:
-                    bg = Image.new("RGBA", orig.size, bg_spec)
+                    subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
+                    fg = orig.copy()
+                    fg.putalpha(subject_alpha)
+                    cutout_file = str((SESSION_DIR / f"cutout_{ts}.png").resolve())
+                    fg.save(cutout_file, "PNG")
+                    updated_cutout_path = cutout_file
+
+                bg_spec = self.extra_param or "#ffffff"
+                bg = self._build_backdrop_image(fg.size, bg_spec)
                 final_img = Image.alpha_composite(bg, fg)
-                msg = "Applied custom studio backdrop locally."
+                msg = "Applied clean studio backdrop."
             elif self.quick_tool == "enhance":
-                self.progress.emit(50, "Balancing local contrast, exposure & crispness...")
+                self.progress.emit(50, "Balancing local contrast, exposure and sharpness...")
                 rgb = orig.convert("RGB")
                 rgb = ImageEnhance.Contrast(rgb).enhance(1.16)
                 rgb = ImageEnhance.Color(rgb).enhance(1.14)
                 rgb = ImageEnhance.Sharpness(rgb).enhance(1.25)
                 final_img = rgb.convert("RGBA")
-                msg = "Applied Auto-Enhance (100% local)."
+                updated_cutout_path = ""
+                msg = "Applied Auto-Enhance."
             elif self.quick_tool == "upscale":
                 self.progress.emit(50, "Upscaling resolution 2x with crisp detail sharpening...")
                 w, h = orig.size
                 up = orig.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
                 up = up.filter(ImageFilter.UnsharpMask(radius=1.4, percent=120, threshold=3))
                 final_img = up
-                msg = f"Upscaled 2x to {w * 2}×{h * 2} px."
+                updated_cutout_path = ""
+                msg = f"Upscaled 2x to {w * 2}x{h * 2} px."
+            elif self.quick_tool == "skin_smooth":
+                self.progress.emit(50, "Applying natural frequency-preserving skin smoothing...")
+                bgr = cv2.cvtColor(np.asarray(orig.convert("RGB")), cv2.COLOR_RGB2BGR)
+                smooth = cv2.bilateralFilter(bgr, d=9, sigmaColor=42, sigmaSpace=9)
+                blended = cv2.addWeighted(bgr, 0.45, smooth, 0.55, 0)
+                rgb = Image.fromarray(cv2.cvtColor(blended, cv2.COLOR_BGR2RGB))
+                final_img = rgb.convert("RGBA")
+                updated_cutout_path = ""
+                msg = "Applied Natural Skin Smooth."
+            elif self.quick_tool == "relight_warm":
+                self.progress.emit(50, "Adding warm golden studio key light...")
+                final_img = apply_tone_adjustments(orig, exposure=0.14, warmth=0.36, highlights=0.18, vignette=0.22)
+                updated_cutout_path = ""
+                msg = "Applied Golden Key Relight."
+            elif self.quick_tool == "film_grain":
+                self.progress.emit(50, "Adding organic 35mm film grain...")
+                graded = apply_color_filter(orig.convert("RGB"), "Kodak Portra")
+                arr = np.asarray(graded, dtype=np.float32)
+                rng = np.random.default_rng(42)
+                noise = rng.normal(0.0, 6.5, size=(arr.shape[0], arr.shape[1], 1)).astype(np.float32)
+                arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
+                final_img = Image.fromarray(arr, mode="RGB").convert("RGBA")
+                updated_cutout_path = ""
+                msg = "Applied 35mm Film Grain."
             elif self.quick_tool == "rotate":
                 final_img = orig.rotate(-90, expand=True)
-                msg = "Rotated 90° clockwise."
+                updated_cutout_path = ""
+                msg = "Rotated 90 degrees clockwise."
             elif self.quick_tool == "flip":
                 final_img = ImageOps.mirror(orig)
+                updated_cutout_path = ""
                 msg = "Flipped horizontally."
             elif self.quick_tool == "crop":
-                w, h = orig.size
-                ratio_str = self.extra_param or "1:1"
-                rw, rh = map(int, ratio_str.split(":"))
-                target_ratio = rw / float(rh)
-                cur_ratio = w / float(h)
-                if cur_ratio > target_ratio:
-                    new_w = int(h * target_ratio)
-                    left = (w - new_w) // 2
-                    box = (left, 0, left + new_w, h)
+                if self.crop_box is not None:
+                    self.progress.emit(45, "Applying crop / expanding canvas...")
+                    final_img = expand_transparent_canvas(orig, self.crop_box, self.fill_transparent)
+                    updated_cutout_path = ""
+                    if self.fill_transparent:
+                        msg = f"Expanded & filled canvas ({final_img.width}x{final_img.height} px)."
+                    else:
+                        msg = f"Applied crop ({final_img.width}x{final_img.height} px)."
                 else:
-                    new_h = int(w / target_ratio)
-                    top = (h - new_h) // 2
-                    box = (0, top, w, top + new_h)
-                final_img = orig.crop(box)
-                msg = f"Cropped to {ratio_str} ({final_img.width}×{final_img.height} px)."
+                    w, h = orig.size
+                    ratio_str = self.extra_param or "1:1"
+                    rw, rh = map(int, ratio_str.split(":"))
+                    target_ratio = rw / float(rh)
+                    cur_ratio = w / float(h)
+                    if cur_ratio > target_ratio:
+                        new_w = int(h * target_ratio)
+                        left = (w - new_w) // 2
+                        box = (left, 0, left + new_w, h)
+                    else:
+                        new_h = int(w / target_ratio)
+                        top = (h - new_h) // 2
+                        box = (0, top, w, top + new_h)
+                    final_img = orig.crop(box)
+                    updated_cutout_path = ""
+                    msg = f"Cropped to {ratio_str} ({final_img.width}x{final_img.height} px)."
             else:
                 final_img = orig
                 msg = "Done."
 
-            final_img.save(out_path)
+            final_img.save(out_path, "PNG")
+            del orig, final_img
+            gc.collect()
             self.progress.emit(100, msg)
-            self.finished.emit(out_path)
+            self.finished.emit(out_path, updated_cutout_path)
             return
 
-        # --- TEXT-TO-IMAGE MODE ---
         sd_exe = find_valid_sd_binary()
         paths = get_model_paths(self.model_info)
 
+        # --- TEXT-TO-IMAGE MODE ---
         if not self.image_path:
-            self.progress.emit(25, "Generating new image from prompt locally...")
+            self.progress.emit(15, "Preparing local text-to-image generation...")
             w, h = self.target_size if self.target_size else (512, 512)
             if sd_exe is not None and is_model_installed(self.model_info) and paths:
-                cmd = [
-                    str(sd_exe),
-                    "--diffusion-model", str(paths["diffusion"]),
-                    "--vae", str(paths["vae"]),
-                    "--llm", str(paths["llm"]),
-                    "-p", self.prompt or "cinematic portrait, soft studio lighting, high detail",
-                    "--cfg-scale", "1.0",
-                    "--sampling-method", "euler",
-                    "--steps", "4",
-                    "-W", str(w),
-                    "-H", str(h),
-                    "--seed", str(self.seed),
-                    "--offload-to-cpu",
-                    "-o", out_path
-                ]
-                creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                self._proc = subprocess.Popen(cmd, cwd=str(BIN_DIR), creationflags=creation_flags)
-                self._proc.wait()
+                cmd = self._build_sd_command(sd_exe, paths, out_path, w, h, ref_img_path=None)
+                ok, detail = self._run_sd_subprocess(cmd, base_pct=20)
                 if self._cancelled:
                     self.progress.emit(0, "Generation cancelled.")
-                    self.finished.emit("")
+                    self.finished.emit("", "")
                     return
-                if Path(out_path).exists():
-                    self.progress.emit(100, f"Generated {w}×{h} image 100% locally!")
-                    self.finished.emit(out_path)
+                if ok and Path(out_path).exists():
+                    self.progress.emit(100, f"Generated {w}x{h} image locally.")
+                    self.finished.emit(out_path, "")
+                    return
+                else:
+                    fallback = self._generate_procedural_placeholder((w, h))
+                    fallback.save(out_path, "PNG")
+                    self.progress.emit(100, f"Diffusion engine notice ({detail}); generated preview canvas.")
+                    self.finished.emit(out_path, "")
                     return
 
             fallback = self._generate_procedural_placeholder((w, h))
-            fallback.save(out_path)
-            self.progress.emit(100, "Generated preview canvas (Install Tier 2 model + bin/sd-cli.exe for full AI generation).")
-            self.finished.emit(out_path)
+            fallback.save(out_path, "PNG")
+            self.progress.emit(100, "Generated preview canvas (Download an AI model in Settings for full diffusion).")
+            self.finished.emit(out_path, "")
             return
 
-        # --- IMAGE EDITING MODE ---
-        self.progress.emit(15, "Step 1/3: Preparing local image & optional face mask...")
-        orig = Image.open(self.image_path).convert("RGBA")
+        # --- IMAGE-TO-IMAGE / PROMPT EDIT MODE ---
+        self.progress.emit(15, "Step 1/2: Resizing input to safe 512px inference canvas...")
+        with Image.open(self.image_path) as im:
+            orig = im.convert("RGBA")
         out_size = self.target_size if self.target_size else orig.size
-        face_mask = detect_face_mask(self.image_path) if self.face_lock else Image.new("L", orig.size, 0)
 
-        self.progress.emit(45, f"Step 2/3: Running {self.model_info['id']} locally on your PC...")
-        status_note = "Done! 100% processed locally on your device."
+        status_note = "Done. Processed 100% locally on your device."
 
         if sd_exe is not None and is_model_installed(self.model_info) and paths:
-            cmd = [
-                str(sd_exe),
-                "--diffusion-model", str(paths["diffusion"]),
-                "--vae", str(paths["vae"]),
-                "--llm", str(paths["llm"]),
-                "-r", self.image_path,
-                "-p", self.prompt or "studio portrait lighting, natural colors",
-                "--strength", str(round(self.strength, 2)),
-                "--cfg-scale", "1.0",
-                "--sampling-method", "euler",
-                "--steps", "4",
-                "--seed", str(self.seed),
-                "--offload-to-cpu",
-                "-o", out_path
-            ]
+            temp_input_path, infer_w, infer_h = self._prepare_inference_image(self.image_path, ts, max_side=512)
+            self.progress.emit(25, f"Step 2/2: Running {self.model_info['id']} ({infer_w}x{infer_h}) locally...")
+            cmd = self._build_sd_command(sd_exe, paths, out_path, infer_w, infer_h, ref_img_path=temp_input_path)
+            ok, detail = self._run_sd_subprocess(cmd, base_pct=25)
             try:
-                creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                self._proc = subprocess.Popen(cmd, cwd=str(BIN_DIR), creationflags=creation_flags)
-                self._proc.wait()
-                if self._cancelled:
-                    self.progress.emit(0, "Edit cancelled.")
-                    self.finished.emit("")
-                    return
-                if Path(out_path).exists():
-                    edited = Image.open(out_path).convert("RGBA").resize(orig.size)
-                else:
-                    edited = self._instant_local_edit(orig)
-                    status_note = "Diffusion engine exited without output; applied Instant Local Mode."
-            except OSError as e:
+                Path(temp_input_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+            if self._cancelled:
+                self.progress.emit(0, "Edit cancelled.")
+                self.finished.emit("", "")
+                return
+
+            if ok and Path(out_path).exists():
+                with Image.open(out_path) as ed_im:
+                    edited = ed_im.convert("RGBA").resize(out_size, Image.Resampling.LANCZOS)
+            else:
                 edited = self._instant_local_edit(orig)
-                status_note = f"Invalid bin/sd.exe ({e}); used Instant Local Mode instead."
+                status_note = f"Diffusion engine notice ({detail}); applied Instant Local Mode."
         else:
+            self.progress.emit(55, "Applying Instant Local Mode...")
             edited = self._instant_local_edit(orig)
             if paths and not is_model_installed(self.model_info):
-                status_note = "Done (Instant Mode). Install the selected model first for Diffusion edits."
+                status_note = "Applied Instant Local Mode. Download the selected model in Settings for Diffusion."
             elif paths and sd_exe is None:
-                status_note = "Done (Instant Mode). Add valid win-x64 sd-cli.exe/sd.exe in bin/ for Diffusion."
+                status_note = "Applied Instant Local Mode. Place win-x64 sd-cli.exe/sd.exe in bin/ for Diffusion."
 
-        self.progress.emit(85, "Step 3/3: Finalizing local output...")
-        final_img = Image.composite(orig, edited, face_mask) if self.face_lock else edited
-        if out_size != final_img.size:
-            final_img = final_img.resize(out_size, Image.Resampling.LANCZOS)
-        final_img.save(out_path)
+        if out_size != edited.size:
+            edited = edited.resize(out_size, Image.Resampling.LANCZOS)
+        edited.save(out_path, "PNG")
+        del orig, edited
+        gc.collect()
         self.progress.emit(100, status_note)
-        self.finished.emit(out_path)
+        self.finished.emit(out_path, "")
 
 
-class DraggableHUD(QFrame):
-    """Floating glassmorphic toolbar that the user can freely drag anywhere over the canvas."""
-
-    def __init__(self, parent: QWidget):
+class DraggableDock(QFrame):
+    def __init__(self, parent: QWidget, object_name: str = "FloatingHUD"):
         super().__init__(parent)
-        self.setObjectName("FloatingHUD")
+        self.setObjectName(object_name)
         self._drag_offset: QPoint | None = None
         self._user_positioned = False
-
-        self.setStyleSheet("""
-            QFrame#FloatingHUD {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 rgba(15, 23, 42, 235),
-                    stop:0.5 rgba(23, 37, 84, 230),
-                    stop:1 rgba(15, 23, 42, 235));
-                border: 1.5px solid #38bdf8;
-                border-radius: 20px;
-            }
-            QLabel#DragGrip {
-                color: #94a3b8;
-                font-size: 13px;
-                font-weight: bold;
-                padding: 0 4px;
-                background: transparent;
-            }
-            QPushButton {
-                background: transparent;
-                color: #f1f5f9;
-                border: 1px solid transparent;
-                border-radius: 12px;
-                padding: 5px 9px;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background: rgba(56, 189, 248, 55);
-                border: 1px solid #38bdf8;
-                color: #ffffff;
-            }
-            QPushButton:checked {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #06b6d4);
-                color: #ffffff;
-                border: 1px solid #6ee7b7;
-            }
-            QPushButton:disabled {
-                color: #475569;
-            }
-            QComboBox {
-                background-color: rgba(30, 41, 59, 220);
-                color: #f8fafc;
-                border: 1px solid #475569;
-                border-radius: 10px;
-                padding: 3px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }
-        """)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1026,120 +1704,126 @@ class DraggableHUD(QFrame):
 
 
 class InteractiveViewport(QWidget):
-    """
-    Studio viewport with:
-    - Drag & drop image loading
-    - Animated processing scanline sweep during AI operations
-    - Interactive Split Compare slider with spring animation
-    - Mouse-wheel & HUD Zoom + Drag-to-Pan + View-As modes (Fit / 1:1 / Fill)
-    - First-time interactive Onboarding Cards when empty
-    - Draggable floating glassmorphic HUD bar
-    """
     fileDropped = Signal(str)
     requestOpen = Signal()
-    requestSample = Signal()
     requestGenerateMode = Signal()
+    promptSubmitted = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
-        self.setMinimumSize(420, 420)
+        self.setMinimumSize(460, 460)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMouseTracking(True)
 
+        self.theme_mode = "dark"
         self.split_mode = False
         self.split_ratio = 0.5
         self._dragging_split = False
         self._force_original = False
 
-        # Zoom & Pan state
-        self.view_mode = "Fit"  # "Fit" | "1:1" | "Fill"
+        self.view_mode = "Fit"
         self.zoom_factor = 1.0
         self.pan_offset = QPoint(0, 0)
         self._panning = False
         self._pan_start = QPoint(0, 0)
 
+        # Smart Mask Brush state ("off" | "restore" | "erase")
+        self.brush_mode = "off"
+        self.brush_radius = 28
+        self._painting_brush = False
+        self._last_brush_pt: tuple[int, int] | None = None
+        self._hover_pos: QPoint | None = None
+        self._scribble_mask: np.ndarray | None = None
+        self._mask_overlay_pix: QPixmap | None = None
+
+        # Interactive Locked-Aspect Crop & Canvas Expansion state
+        self.crop_active = False
+        self.crop_aspect: float | None = None
+        self.crop_norm_rect = QRectF(0.1, 0.1, 0.8, 0.8)
+        self._crop_drag_mode: str | None = None
+        self._crop_drag_start_pt = QPointF()
+        self._crop_drag_start_rect = QRectF()
+
         self._orig_pix: QPixmap | None = None
         self._edit_pix: QPixmap | None = None
         self._live_preview_pix: QPixmap | None = None
 
-        # Processing sweep animation state
         self._is_processing = False
         self._sweep_pos = 0.0
         self._sweep_timer = QTimer(self)
         self._sweep_timer.setInterval(16)
         self._sweep_timer.timeout.connect(self._tick_sweep)
 
-        # Split-slider smooth intro animation
         self._split_anim_timer = QTimer(self)
         self._split_anim_timer.setInterval(16)
         self._split_anim_timer.timeout.connect(self._tick_split_anim)
         self._split_target = 0.5
 
-        # Empty-state Onboarding Overlay
         self.empty_overlay = QWidget(self)
         ov_lay = QVBoxLayout(self.empty_overlay)
         ov_lay.setAlignment(Qt.AlignCenter)
         ov_lay.setSpacing(14)
 
-        self.empty_title = QLabel("✦ Imikeep Local AI Studio ✦")
+        self.empty_title = QLabel("Imikeep Local AI Photo Studio")
         self.empty_title.setAlignment(Qt.AlignCenter)
-        self.empty_title.setStyleSheet("font-size: 22px; font-weight: bold; color: #f8fafc; background: transparent;")
 
-        self.empty_sub = QLabel("Drag & drop any portrait or photo here, or choose a quick start:")
+        self.empty_sub = QLabel("Drop any photo onto the canvas, paste from clipboard (Ctrl+V), or start below:")
         self.empty_sub.setAlignment(Qt.AlignCenter)
-        self.empty_sub.setStyleSheet("font-size: 12px; color: #cbd5e1; background: transparent;")
 
         cards_row = QHBoxLayout()
-        cards_row.setSpacing(14)
+        cards_row.setSpacing(16)
         cards_row.setAlignment(Qt.AlignCenter)
 
-        self.card_open = self._make_onboard_card("📂  Open Photo", "Browse JPG, PNG, WebP\nor press Ctrl+V to paste", "#0ea5e9")
-        self.card_sample = self._make_onboard_card("🧪  Sample Portrait", "Test Bokeh & Cutout\nin 3 seconds offline", "#10b981")
-        self.card_gen = self._make_onboard_card("✨  Text-to-Image", "Create a new image\nfrom a text prompt", "#a855f7")
+        self.card_open = self._make_onboard_card("Open Local Photo", "Browse JPG, PNG, or WebP\nfrom your computer")
+        self.card_gen = self._make_onboard_card("Text-to-Image Studio", "Enter a prompt in the dock\nbelow to generate locally")
 
         self.card_open.clicked.connect(self.requestOpen.emit)
-        self.card_sample.clicked.connect(self.requestSample.emit)
         self.card_gen.clicked.connect(self.requestGenerateMode.emit)
 
         cards_row.addWidget(self.card_open)
-        cards_row.addWidget(self.card_sample)
         cards_row.addWidget(self.card_gen)
 
         ov_lay.addWidget(self.empty_title)
         ov_lay.addWidget(self.empty_sub)
         ov_lay.addLayout(cards_row)
+        ov_lay.addSpacing(90)
 
-        # Draggable Floating Glassmorphic HUD
-        self.hud = DraggableHUD(self)
+        # 1. TOP DRAGGABLE UTILITY BAR
+        self.hud = DraggableDock(self, "TopFloatingHUD")
         hud_lay = QHBoxLayout(self.hud)
         hud_lay.setContentsMargins(10, 5, 10, 5)
         hud_lay.setSpacing(4)
 
-        self.hud_grip = QLabel("⋮⋮")
+        self.hud_grip = QLabel("::")
         self.hud_grip.setObjectName("DragGrip")
-        self.hud_grip.setToolTip("Drag to move toolbar anywhere on canvas")
+        self.hud_grip.setToolTip("Drag to move toolbar")
         self.hud_grip.setCursor(Qt.OpenHandCursor)
 
-        self.hud_undo = QPushButton("↶ Undo")
-        self.hud_redo = QPushButton("↷ Redo")
-        self.hud_split = QPushButton("◫ Split")
+        self.hud_open = QPushButton("Open")
+        self.hud_open.setIcon(create_ui_icon("open"))
+        self.hud_undo = QPushButton("Undo")
+        self.hud_undo.setIcon(create_ui_icon("undo"))
+        self.hud_redo = QPushButton("Redo")
+        self.hud_redo.setIcon(create_ui_icon("redo"))
+        self.hud_split = QPushButton("Split")
+        self.hud_split.setIcon(create_ui_icon("split"))
         self.hud_split.setCheckable(True)
-        self.hud_hold = QPushButton("👁 Original")
-        self.hud_clear = QPushButton("✕ Clear")
+        self.hud_hold = QPushButton("Original")
+        self.hud_hold.setIcon(create_ui_icon("eye"))
+        self.hud_clear = QPushButton("Clear")
 
-        self.hud_zoom_out = QPushButton("−")
-        self.hud_zoom_out.setFixedWidth(28)
-        self.hud_zoom_out.setToolTip("Zoom Out")
+        self.hud_zoom_out = QPushButton("-")
+        self.hud_zoom_out.setFixedWidth(26)
         self.hud_zoom_lbl = QPushButton("100%")
-        self.hud_zoom_lbl.setToolTip("Click to Reset Zoom & Pan")
+        self.hud_zoom_lbl.setToolTip("Reset Zoom & Pan")
         self.hud_zoom_in = QPushButton("+")
-        self.hud_zoom_in.setFixedWidth(28)
-        self.hud_zoom_in.setToolTip("Zoom In")
+        self.hud_zoom_in.setFixedWidth(26)
 
         self.hud_view_combo = QComboBox()
         self.hud_view_combo.addItems(["View: Fit", "View: 1:1", "View: Fill"])
-        self.hud_view_combo.setToolTip("Change Canvas View Mode")
 
+        self.hud_open.clicked.connect(self.requestOpen.emit)
         self.hud_zoom_out.clicked.connect(lambda: self.adjust_zoom(0.85))
         self.hud_zoom_in.clicked.connect(lambda: self.adjust_zoom(1.18))
         self.hud_zoom_lbl.clicked.connect(self.reset_view)
@@ -1147,7 +1831,7 @@ class InteractiveViewport(QWidget):
 
         hud_lay.addWidget(self.hud_grip)
         for b in (
-            self.hud_undo, self.hud_redo, self.hud_split, self.hud_hold,
+            self.hud_open, self.hud_undo, self.hud_redo, self.hud_split, self.hud_hold,
             self.hud_zoom_out, self.hud_zoom_lbl, self.hud_zoom_in
         ):
             b.setCursor(Qt.PointingHandCursor)
@@ -1155,29 +1839,367 @@ class InteractiveViewport(QWidget):
         hud_lay.addWidget(self.hud_view_combo)
         self.hud_clear.setCursor(Qt.PointingHandCursor)
         hud_lay.addWidget(self.hud_clear)
-
         self.hud.hide()
 
-    def _make_onboard_card(self, title: str, subtitle: str, accent: str) -> QPushButton:
+        # 2. BOTTOM FLOATING AI PROMPT BAR
+        self.prompt_dock = DraggableDock(self, "BottomPromptDock")
+        pd_lay = QVBoxLayout(self.prompt_dock)
+        pd_lay.setContentsMargins(12, 9, 12, 9)
+        pd_lay.setSpacing(7)
+
+        top_dock_row = QHBoxLayout()
+        top_dock_row.setSpacing(8)
+        self.dock_grip = QLabel(":: AI Prompt")
+        self.dock_grip.setCursor(Qt.OpenHandCursor)
+
+        self.recent_combo = QComboBox()
+        self.recent_combo.setObjectName("RecentDockCombo")
+        self.recent_combo.setMinimumWidth(210)
+
+        self.clear_prompt_btn = QPushButton("Clear Prompt")
+        self.clear_prompt_btn.setObjectName("ClearPromptBtn")
+        self.clear_prompt_btn.setCursor(Qt.PointingHandCursor)
+
+        top_dock_row.addWidget(self.dock_grip)
+        top_dock_row.addWidget(self.recent_combo, stretch=1)
+        top_dock_row.addWidget(self.clear_prompt_btn)
+        pd_lay.addLayout(top_dock_row)
+
+        bot_dock_row = QHBoxLayout()
+        bot_dock_row.setSpacing(8)
+        self.prompt_input = WrappingPromptEdit()
+        self.prompt_input.submitRequested.connect(self.promptSubmitted.emit)
+        self.clear_prompt_btn.clicked.connect(self.prompt_input.clear)
+
+        self.dock_run_btn = QPushButton("Generate")
+        self.dock_run_btn.setObjectName("DockRunBtn")
+        self.dock_run_btn.setMinimumHeight(56)
+        self.dock_run_btn.setMinimumWidth(135)
+        self.dock_run_btn.setCursor(Qt.PointingHandCursor)
+        self.dock_run_btn.clicked.connect(self.promptSubmitted.emit)
+
+        bot_dock_row.addWidget(self.prompt_input, stretch=1)
+        bot_dock_row.addWidget(self.dock_run_btn)
+        pd_lay.addLayout(bot_dock_row)
+
+        self.apply_theme("dark")
+
+    def _make_onboard_card(self, title: str, subtitle: str) -> QPushButton:
         btn = QPushButton(f"{title}\n\n{subtitle}")
-        btn.setFixedSize(178, 110)
+        btn.setFixedSize(200, 112)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setStyleSheet(f"""
-            QPushButton {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #172033, stop:1 #0f172a);
-                color: #f8fafc;
-                border: 1.5px solid #334155;
-                border-radius: 14px;
-                padding: 12px;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #1e293b, stop:1 #1e1b4b);
-                border: 2px solid {accent};
-            }}
-        """)
         return btn
+
+    def apply_theme(self, theme: str):
+        self.theme_mode = theme
+        if theme == "white":
+            self.empty_title.setStyleSheet("font-size: 21px; font-weight: 700; color: #0f172a; background: transparent;")
+            self.empty_sub.setStyleSheet("font-size: 12px; color: #475569; background: transparent;")
+            card_css = """
+                QPushButton {
+                    background-color: #ffffff;
+                    color: #0f172a;
+                    border: 1.5px solid #cbd5e1;
+                    border-radius: 12px;
+                    padding: 12px;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                QPushButton:hover {
+                    background-color: #f1f5f9;
+                    border: 1.5px solid #4f46e5;
+                }
+            """
+            self.card_open.setStyleSheet(card_css)
+            self.card_gen.setStyleSheet(card_css)
+            self.hud.setStyleSheet("""
+                QFrame#TopFloatingHUD {
+                    background-color: rgba(255, 255, 255, 244);
+                    border: 1px solid #cbd5e1;
+                    border-radius: 14px;
+                }
+                QLabel#DragGrip { color: #64748b; font-size: 13px; font-weight: bold; padding: 0 3px; background: transparent; }
+                QPushButton { background: transparent; color: #1e293b; border: 1px solid transparent; border-radius: 8px; padding: 5px 8px; font-size: 11px; font-weight: 600; }
+                QPushButton:hover { background: rgba(79, 70, 229, 25); border: 1px solid #4f46e5; color: #0f172a; }
+                QPushButton:checked { background: #4f46e5; color: #ffffff; border: 1px solid #4f46e5; }
+                QPushButton:disabled { color: #94a3b8; }
+                QComboBox { background-color: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 600; }
+            """)
+            self.dock_grip.setStyleSheet("color: #475569; font-size: 11px; font-weight: 700; background: transparent;")
+            self.prompt_dock.setStyleSheet("""
+                QFrame#BottomPromptDock {
+                    background-color: rgba(255, 255, 255, 246);
+                    border: 1.5px solid #cbd5e1;
+                    border-radius: 14px;
+                }
+                QPlainTextEdit {
+                    background-color: #f8fafc;
+                    color: #0f172a;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 10px;
+                    padding: 7px 10px;
+                    font-size: 12px;
+                }
+                QPlainTextEdit:focus { border: 1.5px solid #4f46e5; }
+                QPushButton#ClearPromptBtn {
+                    background-color: #f1f5f9;
+                    color: #334155;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 9px;
+                    padding: 6px 12px;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton#ClearPromptBtn:hover { background-color: #e2e8f0; color: #0f172a; }
+                QPushButton#DockRunBtn {
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f46e5, stop:1 #0284c7);
+                    color: #ffffff;
+                    border: 1px solid #4f46e5;
+                    border-radius: 10px;
+                    padding: 8px 18px;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+                QComboBox#RecentDockCombo {
+                    background-color: #f1f5f9;
+                    color: #1e293b;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 8px;
+                    padding: 4px 10px;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+            """)
+            icon_col = "#1e293b"
+        else:
+            self.empty_title.setStyleSheet("font-size: 21px; font-weight: 700; color: #f8fafc; background: transparent;")
+            self.empty_sub.setStyleSheet("font-size: 12px; color: #94a3b8; background: transparent;")
+            card_css = """
+                QPushButton {
+                    background-color: #141923;
+                    color: #f8fafc;
+                    border: 1px solid #283044;
+                    border-radius: 12px;
+                    padding: 12px;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                QPushButton:hover {
+                    background-color: #1b2230;
+                    border: 1.5px solid #6366f1;
+                }
+            """
+            self.card_open.setStyleSheet(card_css)
+            self.card_gen.setStyleSheet(card_css)
+            self.hud.setStyleSheet("""
+                QFrame#TopFloatingHUD {
+                    background-color: rgba(19, 23, 34, 240);
+                    border: 1px solid #2e374d;
+                    border-radius: 14px;
+                }
+                QLabel#DragGrip { color: #64748b; font-size: 13px; font-weight: bold; padding: 0 3px; background: transparent; }
+                QPushButton { background: transparent; color: #e2e8f0; border: 1px solid transparent; border-radius: 8px; padding: 5px 8px; font-size: 11px; font-weight: 600; }
+                QPushButton:hover { background: rgba(99, 102, 241, 45); border: 1px solid #6366f1; color: #ffffff; }
+                QPushButton:checked { background: #6366f1; color: #ffffff; border: 1px solid #818cf8; }
+                QPushButton:disabled { color: #475569; }
+                QComboBox { background-color: #1b202e; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 600; }
+            """)
+            self.dock_grip.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700; background: transparent;")
+            self.prompt_dock.setStyleSheet("""
+                QFrame#BottomPromptDock {
+                    background-color: rgba(19, 23, 34, 244);
+                    border: 1.5px solid #3b4663;
+                    border-radius: 14px;
+                }
+                QPlainTextEdit {
+                    background-color: #161b26;
+                    color: #f8fafc;
+                    border: 1px solid #2d364c;
+                    border-radius: 10px;
+                    padding: 7px 10px;
+                    font-size: 12px;
+                }
+                QPlainTextEdit:focus { border: 1.5px solid #6366f1; }
+                QPushButton#ClearPromptBtn {
+                    background-color: #23293a;
+                    color: #cbd5e1;
+                    border: 1px solid #38425c;
+                    border-radius: 9px;
+                    padding: 6px 12px;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton#ClearPromptBtn:hover { background-color: #313a52; color: #ffffff; }
+                QPushButton#DockRunBtn {
+                    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #0ea5e9);
+                    color: #ffffff;
+                    border: 1px solid #818cf8;
+                    border-radius: 10px;
+                    padding: 8px 18px;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+                QComboBox#RecentDockCombo {
+                    background-color: #1b202e;
+                    color: #cbd5e1;
+                    border: 1px solid #2e374d;
+                    border-radius: 8px;
+                    padding: 4px 10px;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+            """)
+            icon_col = "#e2e8f0"
+
+        self.hud_open.setIcon(create_ui_icon("open", icon_col))
+        self.hud_undo.setIcon(create_ui_icon("undo", icon_col))
+        self.hud_redo.setIcon(create_ui_icon("redo", icon_col))
+        self.hud_split.setIcon(create_ui_icon("split", icon_col))
+        self.hud_hold.setIcon(create_ui_icon("eye", icon_col))
+        self.update()
+
+    # --- LOCKED-ASPECT CROP & CANVAS EXPANSION METHODS ---
+    def start_crop_mode(self, aspect_ratio: float | None):
+        active = self._edit_pix or self._orig_pix
+        if not active or active.isNull():
+            return
+        self.brush_mode = "off"
+        self.crop_active = True
+        self.crop_aspect = aspect_ratio
+        iw, ih = float(active.width()), float(active.height())
+
+        if aspect_ratio is None:
+            self.crop_norm_rect = QRectF(0.05, 0.05, 0.90, 0.90)
+        else:
+            norm_ratio = aspect_ratio * (ih / max(1.0, iw))
+            if norm_ratio <= 1.0:
+                nh = 0.88
+                nw = nh * norm_ratio
+            else:
+                nw = 0.88
+                nh = nw / norm_ratio
+            self.crop_norm_rect = QRectF((1.0 - nw) / 2.0, (1.0 - nh) / 2.0, nw, nh)
+        self.update()
+
+    def expand_crop_canvas_bounds(self, pad_ratio: float = 0.12):
+        """Expands the active crop box symmetrically outside the photo bounds while keeping aspect locked."""
+        if not self.crop_active:
+            self.start_crop_mode(None)
+        r = self.crop_norm_rect
+        dw = r.width() * pad_ratio
+        dh = r.height() * pad_ratio
+        self.crop_norm_rect = QRectF(r.left() - dw, r.top() - dh, r.width() + 2 * dw, r.height() + 2 * dh)
+        self.update()
+
+    def cancel_crop_mode(self):
+        self.crop_active = False
+        self._crop_drag_mode = None
+        self.setCursor(Qt.ArrowCursor)
+        self.update()
+
+    def get_crop_pixel_box(self) -> tuple[int, int, int, int] | None:
+        active = self._edit_pix or self._orig_pix
+        if not self.crop_active or not active or active.isNull():
+            return None
+        iw, ih = active.width(), active.height()
+        r = self.crop_norm_rect
+        left = int(round(r.left() * iw))
+        top = int(round(r.top() * ih))
+        right = int(round(r.right() * iw))
+        bottom = int(round(r.bottom() * ih))
+        return (left, top, right, bottom)
+
+    def _crop_widget_rect(self, img_rect: QRectF) -> QRectF:
+        r = self.crop_norm_rect
+        return QRectF(
+            img_rect.left() + r.left() * img_rect.width(),
+            img_rect.top() + r.top() * img_rect.height(),
+            r.width() * img_rect.width(),
+            r.height() * img_rect.height(),
+        )
+
+    def _hit_test_crop_handle(self, pos: QPointF, crop_w_rect: QRectF) -> str | None:
+        tol = 13.0
+        corners = {
+            "tl": crop_w_rect.topLeft(),
+            "tr": crop_w_rect.topRight(),
+            "bl": crop_w_rect.bottomLeft(),
+            "br": crop_w_rect.bottomRight(),
+        }
+        for name, c_pt in corners.items():
+            if (pos - c_pt).manhattanLength() <= tol * 1.4:
+                return name
+        if crop_w_rect.contains(pos):
+            return "move"
+        return None
+
+    # --- SMART MASK BRUSH METHODS ---
+    def set_brush_mode(self, mode: str, radius: int = 28):
+        self.brush_mode = mode
+        self.brush_radius = radius
+        if mode != "off":
+            self.crop_active = False
+            self.setCursor(Qt.CrossCursor)
+            self._init_scribble_mask_if_needed()
+        else:
+            self.setCursor(Qt.SplitHCursor if self.split_mode else Qt.ArrowCursor)
+        self.update()
+
+    def _init_scribble_mask_if_needed(self):
+        active = self._edit_pix or self._orig_pix
+        if active and not active.isNull():
+            w, h = active.width(), active.height()
+            if self._scribble_mask is None or self._scribble_mask.shape != (h, w):
+                self._scribble_mask = np.full((h, w), 128, dtype=np.uint8)
+                self._rebuild_mask_overlay()
+
+    def clear_scribble_mask(self):
+        self._scribble_mask = None
+        self._mask_overlay_pix = None
+        self.update()
+
+    def get_scribble_mask(self) -> np.ndarray | None:
+        if self._scribble_mask is None:
+            return None
+        if np.all(self._scribble_mask == 128):
+            return None
+        return self._scribble_mask.copy()
+
+    def _rebuild_mask_overlay(self):
+        if self._scribble_mask is None:
+            self._mask_overlay_pix = None
+            return
+        h, w = self._scribble_mask.shape
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        restore_px = self._scribble_mask > 200
+        erase_px = self._scribble_mask < 55
+        rgba[restore_px] = [16, 185, 129, 135]
+        rgba[erase_px] = [244, 63, 94, 135]
+        qimg = QImage(rgba.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
+        self._mask_overlay_pix = QPixmap.fromImage(qimg)
+
+    def _paint_scribble_at(self, widget_pos: QPoint):
+        active = self._edit_pix or self._orig_pix
+        if self._scribble_mask is None or not active or active.isNull():
+            return
+        r = self._get_drawn_rect(active)
+        if r.width() <= 1 or r.height() <= 1:
+            return
+        nx = (widget_pos.x() - r.left()) / r.width()
+        ny = (widget_pos.y() - r.top()) / r.height()
+        if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            return
+        h, w = self._scribble_mask.shape
+        ix = int(nx * w)
+        iy = int(ny * h)
+        scaled_radius = max(3, int(self.brush_radius * (w / max(1.0, r.width()))))
+        val = 255 if self.brush_mode == "restore" else 0
+        if self._last_brush_pt is not None:
+            cv2.line(self._scribble_mask, self._last_brush_pt, (ix, iy), val, thickness=scaled_radius * 2)
+        cv2.circle(self._scribble_mask, (ix, iy), scaled_radius, val, -1)
+        self._last_brush_pt = (ix, iy)
+        self._rebuild_mask_overlay()
+        self.update()
 
     def set_processing(self, active: bool):
         self._is_processing = active
@@ -1201,6 +2223,7 @@ class InteractiveViewport(QWidget):
         has_any = (self._orig_pix is not None and not self._orig_pix.isNull())
         self.empty_overlay.setVisible(not has_any)
         self.hud.setVisible(has_any)
+        self.dock_run_btn.setText("Apply Edit" if has_any else "Generate")
         self._position_overlays()
         self.update()
 
@@ -1210,7 +2233,7 @@ class InteractiveViewport(QWidget):
 
     def set_split_mode(self, enabled: bool):
         self.split_mode = enabled
-        self.setCursor(Qt.SplitHCursor if enabled else Qt.ArrowCursor)
+        self.setCursor(Qt.SplitHCursor if enabled else (Qt.CrossCursor if self.brush_mode != "off" else Qt.ArrowCursor))
         if enabled:
             self.split_ratio = 0.08
             self._split_target = 0.5
@@ -1270,20 +2293,34 @@ class InteractiveViewport(QWidget):
 
     def _position_overlays(self):
         self.empty_overlay.setGeometry(self.rect())
+
         self.hud.adjustSize()
         if not self.hud._user_positioned:
             hx = (self.width() - self.hud.width()) // 2
-            hy = self.height() - self.hud.height() - 16
-            self.hud.move(max(12, hx), max(12, hy))
+            self.hud.move(max(12, hx), 14)
         else:
             max_x = max(8, self.width() - self.hud.width() - 8)
             max_y = max(8, self.height() - self.hud.height() - 8)
             self.hud.move(max(8, min(max_x, self.hud.x())), max(8, min(max_y, self.hud.y())))
 
+        dock_w = min(740, max(360, self.width() - 36))
+        self.prompt_dock.setFixedWidth(dock_w)
+        self.prompt_dock.adjustSize()
+        if not self.prompt_dock._user_positioned:
+            px = (self.width() - self.prompt_dock.width()) // 2
+            py = self.height() - self.prompt_dock.height() - 14
+            self.prompt_dock.move(max(12, px), max(12, py))
+        else:
+            max_x = max(8, self.width() - self.prompt_dock.width() - 8)
+            max_y = max(8, self.height() - self.prompt_dock.height() - 8)
+            self.prompt_dock.move(max(8, min(max_x, self.prompt_dock.x())), max(8, min(max_y, self.prompt_dock.y())))
+
     def _get_drawn_rect(self, pix: QPixmap) -> QRectF:
-        pad = 24
-        avail_w = max(10, self.width() - pad * 2)
-        avail_h = max(10, self.height() - pad * 2 - 44)
+        top_reserve = 58
+        bot_reserve = 122
+        pad_x = 34
+        avail_w = max(10, self.width() - pad_x * 2)
+        avail_h = max(10, self.height() - top_reserve - bot_reserve)
 
         if self.view_mode == "1:1":
             base_w, base_h = float(pix.width()), float(pix.height())
@@ -1294,10 +2331,11 @@ class InteractiveViewport(QWidget):
             scaled_size = pix.size().scaled(avail_w, avail_h, Qt.KeepAspectRatio)
             base_w, base_h = float(scaled_size.width()), float(scaled_size.height())
 
-        w = base_w * self.zoom_factor
-        h = base_h * self.zoom_factor
+        scale_adjust = 0.84 if self.crop_active else 1.0
+        w = base_w * self.zoom_factor * scale_adjust
+        h = base_h * self.zoom_factor * scale_adjust
         x = (self.width() - w) / 2.0 + self.pan_offset.x()
-        y = (self.height() - 36 - h) / 2.0 + self.pan_offset.y()
+        y = top_reserve + (avail_h - h) / 2.0 + self.pan_offset.y()
         return QRectF(x, y, w, h)
 
     def paintEvent(self, event):
@@ -1306,12 +2344,12 @@ class InteractiveViewport(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
 
-        # Stage background with subtle radial/diagonal depth
-        stage_grad = QLinearGradient(0, 0, self.width(), self.height())
-        stage_grad.setColorAt(0.0, QColor("#090d16"))
-        stage_grad.setColorAt(1.0, QColor("#111827"))
-        p.setBrush(QBrush(stage_grad))
-        p.setPen(QPen(QColor("#28354d"), 1.5))
+        if self.theme_mode == "white":
+            p.setBrush(QBrush(QColor("#e2e8f0")))
+            p.setPen(QPen(QColor("#cbd5e1"), 1.2))
+        else:
+            p.setBrush(QBrush(QColor("#0b0d11")))
+            p.setPen(QPen(QColor("#232938"), 1.2))
         p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 12, 12)
 
         active = self._live_preview_pix or (
@@ -1325,47 +2363,94 @@ class InteractiveViewport(QWidget):
 
         p.save()
         p.setClipRect(self.rect().adjusted(4, 4, -4, -4))
-        p.setClipRect(target_rect, Qt.IntersectClip)
 
-        # Checkerboard transparency grid behind image
+        board_rect = target_rect.united(self._crop_widget_rect(target_rect)) if self.crop_active else target_rect
+        p.save()
+        p.setClipRect(board_rect, Qt.IntersectClip)
         tile = 14
-        c1, c2 = QColor("#162032"), QColor("#1f2d44")
-        x0, y0 = int(target_rect.left()), int(target_rect.top())
-        x1, y1 = int(target_rect.right()) + tile, int(target_rect.bottom()) + tile
+        c1 = QColor("#f8fafc") if self.theme_mode == "white" else QColor("#151922")
+        c2 = QColor("#cbd5e1") if self.theme_mode == "white" else QColor("#1e2430")
+        x0, y0 = int(board_rect.left()), int(board_rect.top())
+        x1, y1 = int(board_rect.right()) + tile, int(board_rect.bottom()) + tile
         for yy in range(y0, y1, tile):
             for xx in range(x0, x1, tile):
                 p.fillRect(xx, yy, tile, tile, c1 if (((xx - x0) // tile + (yy - y0) // tile) % 2 == 0) else c2)
+        p.restore()
 
+        p.save()
+        p.setClipRect(target_rect, Qt.IntersectClip)
         if self.split_mode and not self._force_original and self._orig_pix and (self._live_preview_pix or self._edit_pix):
             edit_source = self._live_preview_pix or self._edit_pix
             split_x = target_rect.left() + target_rect.width() * self.split_ratio
 
-            # Left: Original
             p.setClipRect(QRectF(target_rect.left(), target_rect.top(), split_x - target_rect.left(), target_rect.height()))
             p.drawPixmap(target_rect.toRect(), self._orig_pix)
 
-            # Right: Edited
             p.setClipRect(QRectF(split_x, target_rect.top(), target_rect.right() - split_x, target_rect.height()))
             p.drawPixmap(target_rect.toRect(), edit_source)
 
             p.setClipRect(target_rect)
-            p.setPen(QPen(QColor("#38bdf8"), 2.5))
+            p.setPen(QPen(QColor("#6366f1"), 2.2))
             p.drawLine(int(split_x), int(target_rect.top()), int(split_x), int(target_rect.bottom()))
 
             cy = int(target_rect.center().y())
-            p.setBrush(QBrush(QColor("#0ea5e9")))
+            p.setBrush(QBrush(QColor("#6366f1")))
             p.setPen(QPen(QColor("#ffffff"), 2))
-            p.drawEllipse(int(split_x) - 12, cy - 12, 24, 24)
+            p.drawEllipse(int(split_x) - 11, cy - 11, 22, 22)
         else:
             p.drawPixmap(target_rect.toRect(), active)
 
-        # Animated Cyan-Emerald Scanline Sweep during active AI processing
+        if self._mask_overlay_pix is not None and self.brush_mode != "off":
+            p.drawPixmap(target_rect.toRect(), self._mask_overlay_pix)
+        p.restore()
+
+        if self.crop_active:
+            cw = self._crop_widget_rect(target_rect)
+            outer_path = QPainterPath()
+            outer_path.addRect(QRectF(self.rect()))
+            inner_path = QPainterPath()
+            inner_path.addRect(cw)
+            dim_path = outer_path.subtracted(inner_path)
+            p.fillPath(dim_path, QBrush(QColor(0, 0, 0, 130)))
+
+            p.setPen(QPen(QColor("#38bdf8"), 2.0))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(cw)
+
+            p.setPen(QPen(QColor(255, 255, 255, 110), 1.0, Qt.DashLine))
+            for step in (1.0 / 3.0, 2.0 / 3.0):
+                gx = cw.left() + cw.width() * step
+                gy = cw.top() + cw.height() * step
+                p.drawLine(QPointF(gx, cw.top()), QPointF(gx, cw.bottom()))
+                p.drawLine(QPointF(cw.left(), gy), QPointF(cw.right(), gy))
+
+            p.setBrush(QBrush(QColor("#ffffff")))
+            p.setPen(QPen(QColor("#4f46e5"), 2.0))
+            for pt in (cw.topLeft(), cw.topRight(), cw.bottomLeft(), cw.bottomRight()):
+                p.drawRect(QRectF(pt.x() - 6.0, pt.y() - 6.0, 12.0, 12.0))
+
+            box_px = self.get_crop_pixel_box()
+            if box_px:
+                bw = box_px[2] - box_px[0]
+                bh = box_px[3] - box_px[1]
+                is_exp = box_px[0] < 0 or box_px[1] < 0 or box_px[2] > active.width() or box_px[3] > active.height()
+                tag = f"{bw} x {bh} px" + (" (Canvas Expanded)" if is_exp else " (Locked)")
+                p.setPen(QPen(QColor("#ffffff")))
+                p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                p.drawText(QPointF(cw.left() + 4, max(76.0, cw.top() - 6)), tag)
+
+        if self.brush_mode != "off" and self._hover_pos is not None:
+            ring_col = QColor("#10b981") if self.brush_mode == "restore" else QColor("#f43f5e")
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(ring_col, 2.0))
+            p.drawEllipse(self._hover_pos, self.brush_radius, self.brush_radius)
+
         if self._is_processing:
             sweep_x = target_rect.left() + target_rect.width() * self._sweep_pos
-            grad = QLinearGradient(sweep_x - 80, 0, sweep_x + 80, 0)
-            grad.setColorAt(0.0, QColor(56, 189, 248, 0))
-            grad.setColorAt(0.5, QColor(16, 185, 129, 95))
-            grad.setColorAt(1.0, QColor(168, 85, 247, 0))
+            grad = QLinearGradient(sweep_x - 75, 0, sweep_x + 75, 0)
+            grad.setColorAt(0.0, QColor(99, 102, 241, 0))
+            grad.setColorAt(0.5, QColor(14, 165, 233, 90))
+            grad.setColorAt(1.0, QColor(99, 102, 241, 0))
             p.fillRect(target_rect, QBrush(grad))
             p.setPen(QPen(QColor("#38bdf8"), 2))
             p.drawLine(int(sweep_x), int(target_rect.top()), int(sweep_x), int(target_rect.bottom()))
@@ -1374,6 +2459,25 @@ class InteractiveViewport(QWidget):
         p.end()
 
     def mousePressEvent(self, event):
+        active = self._edit_pix or self._orig_pix
+        if self.crop_active and event.button() == Qt.LeftButton and active and not active.isNull():
+            img_r = self._get_drawn_rect(active)
+            cw = self._crop_widget_rect(img_r)
+            mode = self._hit_test_crop_handle(event.position(), cw)
+            if mode is not None:
+                self._crop_drag_mode = mode
+                self._crop_drag_start_pt = event.position()
+                self._crop_drag_start_rect = QRectF(self.crop_norm_rect)
+                event.accept()
+                return
+
+        if self.brush_mode != "off" and event.button() == Qt.LeftButton and active:
+            self._painting_brush = True
+            self._last_brush_pt = None
+            self._paint_scribble_at(event.position().toPoint())
+            event.accept()
+            return
+
         if self.split_mode and event.button() == Qt.LeftButton and self._orig_pix:
             self._dragging_split = True
             self._update_split_from_x(event.position().x())
@@ -1384,6 +2488,60 @@ class InteractiveViewport(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        self._hover_pos = event.position().toPoint()
+        active = self._edit_pix or self._orig_pix
+
+        if self.crop_active and active and not active.isNull():
+            img_r = self._get_drawn_rect(active)
+            if self._crop_drag_mode is not None:
+                dx = (event.position().x() - self._crop_drag_start_pt.x()) / max(1.0, img_r.width())
+                dy = (event.position().y() - self._crop_drag_start_pt.y()) / max(1.0, img_r.height())
+                sr = self._crop_drag_start_rect
+                if self._crop_drag_mode == "move":
+                    self.crop_norm_rect = QRectF(sr.left() + dx, sr.top() + dy, sr.width(), sr.height())
+                else:
+                    l, t, r, b = sr.left(), sr.top(), sr.right(), sr.bottom()
+                    if "l" in self._crop_drag_mode:
+                        l = min(r - 0.08, l + dx)
+                    if "r" in self._crop_drag_mode:
+                        r = max(l + 0.08, r + dx)
+                    if "t" in self._crop_drag_mode:
+                        t = min(b - 0.08, t + dy)
+                    if "b" in self._crop_drag_mode:
+                        b = max(t + 0.08, b + dy)
+
+                    nw = r - l
+                    nh = b - t
+                    if self.crop_aspect is not None:
+                        iw, ih = float(active.width()), float(active.height())
+                        norm_ratio = self.crop_aspect * (ih / max(1.0, iw))
+                        nh = nw / max(0.05, norm_ratio)
+                        if "t" in self._crop_drag_mode:
+                            t = b - nh
+                        else:
+                            b = t + nh
+                    self.crop_norm_rect = QRectF(l, t, nw, nh)
+                self.update()
+                event.accept()
+                return
+            else:
+                cw = self._crop_widget_rect(img_r)
+                hit = self._hit_test_crop_handle(event.position(), cw)
+                if hit in ("tl", "br"):
+                    self.setCursor(Qt.SizeFDiagCursor)
+                elif hit in ("tr", "bl"):
+                    self.setCursor(Qt.SizeBDiagCursor)
+                elif hit == "move":
+                    self.setCursor(Qt.SizeAllCursor)
+                else:
+                    self.setCursor(Qt.ArrowCursor)
+
+        if self._painting_brush and self.brush_mode != "off":
+            self._paint_scribble_at(self._hover_pos)
+            event.accept()
+            return
+        if self.brush_mode != "off":
+            self.update()
         if self._dragging_split and self.split_mode:
             self._update_split_from_x(event.position().x())
         elif self._panning:
@@ -1392,10 +2550,13 @@ class InteractiveViewport(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        self._crop_drag_mode = None
+        self._painting_brush = False
+        self._last_brush_pt = None
         self._dragging_split = False
         if self._panning:
             self._panning = False
-            self.setCursor(Qt.SplitHCursor if self.split_mode else Qt.ArrowCursor)
+            self.setCursor(Qt.SplitHCursor if self.split_mode else (Qt.CrossCursor if self.brush_mode != "off" else Qt.ArrowCursor))
         super().mouseReleaseEvent(event)
 
     def _update_split_from_x(self, mouse_x: float):
@@ -1413,7 +2574,7 @@ class InteractiveViewport(QWidget):
     def dropEvent(self, event):
         for url in event.mimeData().urls():
             path = url.toLocalFile()
-            if path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            if is_safe_image_path(path):
                 self.fileDropped.emit(path)
                 break
 
@@ -1421,24 +2582,30 @@ class InteractiveViewport(QWidget):
 class ImikeepWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Imikeep — Local Face-Safe AI Photo Studio")
+        self.setWindowTitle("Imikeep - Local AI Photo & Design Studio")
         self.setWindowIcon(create_imikeep_icon(64))
-        self.resize(1380, 860)
+        self.resize(1400, 880)
 
-        self.theme_mode = "aurora"  # "aurora" | "sunset" | "cyber" | "light" | "contrast"
+        self.theme_mode = "dark"
         self.simple_mode = False
         self.current_image: str | None = None
         self.edited_image: str | None = None
+        self.subject_source_image: str | None = None
+        self.cutout_rgba_path: str | None = None
+
         self.history: list[str] = []
         self.history_idx: int = -1
         self.dl_worker: DownloadWorker | None = None
         self.worker: EditWorker | None = None
         self.recent_prompts: list[str] = _CFG.get("recent_prompts", [])
+        self.active_filter: str = "Original"
+        self.filter_thumbs: dict[str, FilterCardButton] = {}
+        self._preset_slots: list = []
 
-        ram_gb, gpu_name = detect_hardware()
+        self.ram_gb, self.gpu_name = detect_hardware()
         valid_sd = find_valid_sd_binary()
         if valid_sd:
-            self.engine_tag = f"Vulkan GPU Ready ({valid_sd.name})"
+            self.engine_tag = f"Local Diffusion Ready ({valid_sd.name})"
         elif (BIN_DIR / "sd.exe").exists() or (BIN_DIR / "sd-cli.exe").exists():
             self.engine_tag = "Invalid bin/sd.exe"
         else:
@@ -1447,10 +2614,10 @@ class ImikeepWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         outer_lay = QVBoxLayout(central)
-        outer_lay.setContentsMargins(12, 12, 12, 8)
+        outer_lay.setContentsMargins(12, 10, 12, 8)
         outer_lay.setSpacing(10)
 
-        # --- TOP STUDIO HEADER BAR ---
+        # --- CLEAN TOP STUDIO HEADER BAR ---
         self.top_header = QFrame()
         self.top_header.setObjectName("CardPanel")
         th_lay = QHBoxLayout(self.top_header)
@@ -1460,33 +2627,12 @@ class ImikeepWindow(QMainWindow):
         logo_lbl = QLabel()
         logo_lbl.setPixmap(create_imikeep_icon(30).pixmap(30, 30))
 
-        self.brand_lbl = QLabel("Imikeep")
-        self.brand_lbl.setFont(QFont("Segoe UI", 15, QFont.Bold))
+        self.brand_lbl = QLabel("Imikeep Studio")
+        self.brand_lbl.setFont(QFont("Segoe UI", 14, QFont.Bold))
 
-        self.privacy_pill = QLabel("🔒 100% Local Offline • Zero Cloud Uploads")
+        self.privacy_pill = QLabel("100% Local Offline Processing")
 
-        self.open_top_btn = QPushButton("📂 Open Photo (Ctrl+O)")
-        self.open_top_btn.setCursor(Qt.PointingHandCursor)
-        self.open_top_btn.clicked.connect(self.open_photo)
-
-        self.paste_top_btn = QPushButton("📋 Paste (Ctrl+V)")
-        self.paste_top_btn.setCursor(Qt.PointingHandCursor)
-        self.paste_top_btn.clicked.connect(self.paste_from_clipboard)
-
-        self.mode_toggle_btn = QPushButton("Mode: Pro")
-        self.mode_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.mode_toggle_btn.setToolTip("Switch between Beginner Plain-English labels and Pro technical labels")
-        self.mode_toggle_btn.clicked.connect(self.toggle_user_mode)
-
-        self.theme_btn = QPushButton("🎨 Theme: Aurora")
-        self.theme_btn.setCursor(Qt.PointingHandCursor)
-        self.theme_btn.clicked.connect(self.cycle_theme)
-
-        self.strip_exif_cb = QCheckBox("Strip EXIF")
-        self.strip_exif_cb.setChecked(True)
-        self.strip_exif_cb.setToolTip("Remove camera GPS & device metadata when saving")
-
-        self.save_top_btn = QPushButton("💾 Export Photo (Ctrl+S)")
+        self.save_top_btn = QPushButton("Export Photo")
         self.save_top_btn.setCursor(Qt.PointingHandCursor)
         self.save_top_btn.clicked.connect(self.save_photo)
 
@@ -1494,11 +2640,6 @@ class ImikeepWindow(QMainWindow):
         th_lay.addWidget(self.brand_lbl)
         th_lay.addWidget(self.privacy_pill)
         th_lay.addStretch()
-        th_lay.addWidget(self.open_top_btn)
-        th_lay.addWidget(self.paste_top_btn)
-        th_lay.addWidget(self.mode_toggle_btn)
-        th_lay.addWidget(self.theme_btn)
-        th_lay.addWidget(self.strip_exif_cb)
         th_lay.addWidget(self.save_top_btn)
         outer_lay.addWidget(self.top_header)
 
@@ -1509,7 +2650,7 @@ class ImikeepWindow(QMainWindow):
         # 1. LEFT TOOL RAIL
         self.tool_rail = QFrame()
         self.tool_rail.setObjectName("CardPanel")
-        self.tool_rail.setFixedWidth(106)
+        self.tool_rail.setFixedWidth(108)
         rail_lay = QVBoxLayout(self.tool_rail)
         rail_lay.setContentsMargins(8, 12, 8, 12)
         rail_lay.setSpacing(8)
@@ -1518,15 +2659,19 @@ class ImikeepWindow(QMainWindow):
         self.nav_group.setExclusive(True)
         self.nav_btns = []
         nav_specs = [
-            ("✨\nAI Studio", 0),
-            ("🎚\nTone &\nColor", 1),
-            ("✂\nCutout &\nCrop", 2),
-            ("📦\nLocal\nModels", 3),
+            ("AI Studio", "studio", 0),
+            ("Tone &\nFilters", "tone", 1),
+            ("Cutout &\nCrop", "cutout", 2),
+            ("Settings", "settings", 3),
         ]
-        for label_txt, idx in nav_specs:
-            nb = QPushButton(label_txt)
+        for label_txt, icon_kind, idx in nav_specs:
+            nb = QToolButton()
+            nb.setText(label_txt)
+            nb.setIcon(create_ui_icon(icon_kind, "#e2e8f0", 20))
+            nb.setIconSize(QSize(20, 20))
+            nb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             nb.setCheckable(True)
-            nb.setFixedHeight(70)
+            nb.setFixedSize(92, 68)
             nb.setCursor(Qt.PointingHandCursor)
             self.nav_group.addButton(nb, idx)
             rail_lay.addWidget(nb)
@@ -1541,8 +2686,8 @@ class ImikeepWindow(QMainWindow):
         self.viewport = InteractiveViewport()
         self.viewport.fileDropped.connect(self.load_image_path)
         self.viewport.requestOpen.connect(self.open_photo)
-        self.viewport.requestSample.connect(self.load_sample_portrait)
         self.viewport.requestGenerateMode.connect(self.focus_generate_mode)
+        self.viewport.promptSubmitted.connect(self.run_edit)
 
         self.viewport.hud_undo.clicked.connect(self.undo_edit)
         self.viewport.hud_redo.clicked.connect(self.redo_edit)
@@ -1550,12 +2695,15 @@ class ImikeepWindow(QMainWindow):
         self.viewport.hud_hold.pressed.connect(lambda: self.viewport.set_force_original(True))
         self.viewport.hud_hold.released.connect(lambda: self.viewport.set_force_original(False))
         self.viewport.hud_clear.clicked.connect(self.clear_canvas)
+
+        self._refresh_recent_combo()
+        self.viewport.recent_combo.currentIndexChanged.connect(self._pick_recent_prompt)
         body_lay.addWidget(self.viewport, stretch=1)
 
-        # 3. RIGHT CONTEXT INSPECTOR (Wider for comfortable Adobe Express-style prompt & sliders)
+        # 3. RIGHT CONTEXT INSPECTOR
         self.inspector_card = QFrame()
         self.inspector_card.setObjectName("CardPanel")
-        self.inspector_card.setFixedWidth(405)
+        self.inspector_card.setFixedWidth(410)
         insp_outer = QVBoxLayout(self.inspector_card)
         insp_outer.setContentsMargins(14, 14, 14, 14)
         insp_outer.setSpacing(10)
@@ -1564,21 +2712,20 @@ class ImikeepWindow(QMainWindow):
         self.inspector_stack.addWidget(self._build_ai_studio_page())
         self.inspector_stack.addWidget(self._build_tone_adjust_page())
         self.inspector_stack.addWidget(self._build_cutout_crop_page())
-        self.inspector_stack.addWidget(self._build_models_page(ram_gb, gpu_name))
+        self.inspector_stack.addWidget(self._build_settings_page())
 
         self.stack_opacity = QGraphicsOpacityEffect(self.inspector_stack)
         self.inspector_stack.setGraphicsEffect(self.stack_opacity)
         self.stack_fade_anim = QPropertyAnimation(self.stack_opacity, b"opacity", self)
-        self.stack_fade_anim.setDuration(190)
+        self.stack_fade_anim.setDuration(180)
         self.stack_fade_anim.setEasingCurve(QEasingCurve.OutCubic)
 
         insp_outer.addWidget(self.inspector_stack, stretch=1)
 
-        # Shared Progress & Cancel Strip at bottom of Right Inspector
         prog_box = QVBoxLayout()
         prog_box.setSpacing(6)
         prog_top = QHBoxLayout()
-        self.status_label = QLabel("Ready. Open a photo or enter a prompt.")
+        self.status_label = QLabel("Ready. Open a photo or enter a prompt in the canvas dock.")
         self.status_label.setWordWrap(True)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
@@ -1601,18 +2748,16 @@ class ImikeepWindow(QMainWindow):
         self.footer_bar = QHBoxLayout()
         self.footer_res_lbl = QLabel("Canvas: Empty")
         self.footer_engine_lbl = QLabel(f"Engine: {self.engine_tag}")
-        self.footer_ram_lbl = QLabel(f"System RAM: {ram_gb} GB")
+        self.footer_ram_lbl = QLabel(f"System RAM: {self.ram_gb} GB")
         self.footer_bar.addWidget(self.footer_res_lbl)
         self.footer_bar.addStretch()
         self.footer_bar.addWidget(self.footer_engine_lbl)
-        self.footer_bar.addWidget(QLabel("  •  "))
+        self.footer_bar.addWidget(QLabel(" | "))
         self.footer_bar.addWidget(self.footer_ram_lbl)
         outer_lay.addLayout(self.footer_bar)
 
-        # Floating Toast Notification
         self.toast = ToastNotification(self)
 
-        # Global Keyboard Shortcuts
         QShortcut(QKeySequence.Open, self, activated=self.open_photo)
         QShortcut(QKeySequence.Save, self, activated=self.save_photo)
         QShortcut(QKeySequence.Undo, self, activated=self.undo_edit)
@@ -1620,7 +2765,6 @@ class ImikeepWindow(QMainWindow):
         QShortcut(QKeySequence.Paste, self, activated=self.paste_from_clipboard)
         QShortcut(QKeySequence.Copy, self, activated=self.copy_to_clipboard)
 
-        # Live RAM telemetry timer
         self.ram_timer = QTimer(self)
         self.ram_timer.setInterval(3000)
         self.ram_timer.timeout.connect(self._update_ram_footer)
@@ -1628,63 +2772,39 @@ class ImikeepWindow(QMainWindow):
 
         self.apply_theme()
         self.update_model_info()
-        QTimer.singleShot(400, self.check_first_run_model)
+        self._refresh_filter_previews()
 
-    # --- INSPECTOR PAGE 0: ADOBE EXPRESS-STYLE AI STUDIO ---
+    # --- INSPECTOR PAGE 0: AI STUDIO ---
     def _build_ai_studio_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        self.p0_title = QLabel("✨ AI Photo Edit & Generation")
+        hdr_row = QHBoxLayout()
+        self.p0_title = QLabel("AI Studio Controls")
         self.p0_title.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        lay.addWidget(self.p0_title)
+        self.shuffle_presets_btn = QPushButton("Shuffle Ideas")
+        self.shuffle_presets_btn.setCursor(Qt.PointingHandCursor)
+        self.shuffle_presets_btn.setToolTip("Show 4 new prompt ideas")
+        self.shuffle_presets_btn.clicked.connect(self._populate_random_presets)
+        hdr_row.addWidget(self.p0_title)
+        hdr_row.addStretch()
+        hdr_row.addWidget(self.shuffle_presets_btn)
+        lay.addLayout(hdr_row)
 
-        # 2x2 Grid of colorful quick style pills so labels never truncate
-        preset_grid = QGridLayout()
-        preset_grid.setSpacing(6)
-        self.preset_btns = []
-        for idx, (label_txt, full_prompt) in enumerate(PRESET_PROMPTS):
-            pbtn = QPushButton(label_txt)
+        self.preset_grid = QGridLayout()
+        self.preset_grid.setSpacing(6)
+        self.preset_btns: list[QPushButton] = []
+        self._preset_slots = [None] * 4
+        for idx in range(4):
+            pbtn = QPushButton("")
             pbtn.setCursor(Qt.PointingHandCursor)
-            pbtn.setMinimumHeight(32)
-            pbtn.clicked.connect(lambda _c=False, pr=full_prompt: self.prompt_input.setPlainText(pr))
-            preset_grid.addWidget(pbtn, idx // 2, idx % 2)
+            pbtn.setMinimumHeight(34)
+            self.preset_grid.addWidget(pbtn, idx // 2, idx % 2)
             self.preset_btns.append(pbtn)
-        lay.addLayout(preset_grid)
-
-        # Adobe Express-inspired gradient prompt card with wrapping text
-        self.prompt_card = QFrame()
-        self.prompt_card.setObjectName("PromptCard")
-        pc_lay = QVBoxLayout(self.prompt_card)
-        pc_lay.setContentsMargins(10, 8, 10, 8)
-        pc_lay.setSpacing(6)
-
-        pc_hdr = QHBoxLayout()
-        pc_lbl = QLabel("AI Prompt (Wraps automatically • Enter to Run)")
-        pc_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #38bdf8;")
-        self.clear_prompt_btn = QPushButton("Clear")
-        self.clear_prompt_btn.setFixedHeight(22)
-        self.clear_prompt_btn.setCursor(Qt.PointingHandCursor)
-        self.clear_prompt_btn.clicked.connect(lambda: self.prompt_input.clear())
-        pc_hdr.addWidget(pc_lbl)
-        pc_hdr.addStretch()
-        pc_hdr.addWidget(self.clear_prompt_btn)
-        pc_lay.addLayout(pc_hdr)
-
-        self.prompt_input = WrappingPromptEdit()
-        self.prompt_input.submitRequested.connect(self.run_edit)
-        pc_lay.addWidget(self.prompt_input)
-        lay.addWidget(self.prompt_card)
-
-        # Recent Prompts Dropdown
-        self.recent_combo = QComboBox()
-        self.recent_combo.addItem("🕘 Recent prompts...")
-        for rp in self.recent_prompts:
-            self.recent_combo.addItem(rp)
-        self.recent_combo.currentIndexChanged.connect(self._pick_recent_prompt)
-        lay.addWidget(self.recent_combo)
+        self._populate_random_presets()
+        lay.addLayout(self.preset_grid)
 
         ar_row = QHBoxLayout()
         self.ar_lbl = QLabel("Output Size:")
@@ -1695,15 +2815,11 @@ class ImikeepWindow(QMainWindow):
         ar_row.addWidget(self.ar_combo, stretch=1)
         lay.addLayout(ar_row)
 
-        self.face_lock_cb = QCheckBox("Strict Face-Lock (Protect eyes, nose & lips)")
-        self.face_lock_cb.setChecked(False)
-        lay.addWidget(self.face_lock_cb)
-
         self.strength_label = QLabel("Edit Strength: 55%")
         lay.addWidget(self.strength_label)
 
         self.strength_slider = GradientSlider(
-            [(0.0, "#38bdf8"), (0.5, "#10b981"), (1.0, "#a855f7")],
+            [(0.0, "#38bdf8"), (0.5, "#6366f1"), (1.0, "#a855f7")],
             default_val=55
         )
         self.strength_slider.setRange(15, 90)
@@ -1711,62 +2827,84 @@ class ImikeepWindow(QMainWindow):
         self.strength_slider.valueChanged.connect(self._on_strength_changed)
         lay.addWidget(self.strength_slider)
 
-        # Seed Control Row
-        seed_row = QHBoxLayout()
-        self.seed_lbl = QLabel("Seed:")
-        self.seed_spin = QSpinBox()
-        self.seed_spin.setRange(-1, 2147483647)
-        self.seed_spin.setValue(-1)
-        self.seed_spin.setSpecialValueText("Random")
-        self.seed_rand_btn = QPushButton("🎲")
-        self.seed_rand_btn.setFixedWidth(36)
-        self.seed_rand_btn.setToolTip("Pick a fixed random seed for reproducible edits")
-        self.seed_rand_btn.clicked.connect(lambda: self.seed_spin.setValue(random.randint(1000, 99999999)))
-        seed_row.addWidget(self.seed_lbl)
-        seed_row.addWidget(self.seed_spin, stretch=1)
-        seed_row.addWidget(self.seed_rand_btn)
-        lay.addLayout(seed_row)
-
-        # Wide Primary Action Button
-        self.run_btn = QPushButton("✨ Generate New AI Image")
-        self.run_btn.setMinimumHeight(44)
-        self.run_btn.setCursor(Qt.PointingHandCursor)
-        self.run_btn.clicked.connect(self.run_edit)
-        lay.addWidget(self.run_btn)
-
-        # Quick 1-click Portrait Helpers
-        self.quick_hdr = QLabel("1-Click Local Portrait Helpers")
+        self.quick_hdr = QLabel("1-Click Local Studio Tools")
         self.quick_hdr.setFont(QFont("Segoe UI", 11, QFont.Bold))
         lay.addWidget(self.quick_hdr)
 
-        q_grid = QHBoxLayout()
-        self.bokeh_btn = QPushButton("📷 DSLR Bokeh")
-        self.enhance_btn = QPushButton("🪄 Auto-Enhance")
-        self.upscale_btn = QPushButton("🔍 2x Upscale")
-        for b, t in ((self.bokeh_btn, "bokeh"), (self.enhance_btn, "enhance"), (self.upscale_btn, "upscale")):
-            b.setMinimumHeight(34)
-            b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _c=False, tool=t: self.run_quick_tool(tool))
-            q_grid.addWidget(b)
+        q_grid = QGridLayout()
+        q_grid.setSpacing(6)
+        quick_specs = [
+            ("DSLR Bokeh", "bokeh"),
+            ("Auto-Enhance", "enhance"),
+            ("2x Upscale", "upscale"),
+            ("Skin Smooth", "skin_smooth"),
+            ("Relight Warm", "relight_warm"),
+            ("35mm Grain", "film_grain"),
+        ]
+        for idx, (q_label, q_code) in enumerate(quick_specs):
+            qb = QPushButton(q_label)
+            qb.setMinimumHeight(36)
+            qb.setCursor(Qt.PointingHandCursor)
+            qb.clicked.connect(lambda _c=False, tool=q_code: self.run_quick_tool(tool))
+            q_grid.addWidget(qb, idx // 2, idx % 2)
         lay.addLayout(q_grid)
 
         lay.addStretch()
         return page
 
-    # --- INSPECTOR PAGE 1: REAL-TIME COLOR-GRADED TONE & ADJUSTMENTS ---
+    def _populate_random_presets(self):
+        chosen = random.sample(PROMPT_IDEAS_POOL, min(4, len(PROMPT_IDEAS_POOL)))
+        for idx, (btn, (label_txt, full_prompt)) in enumerate(zip(self.preset_btns, chosen)):
+            btn.setText(label_txt)
+            btn.setToolTip(full_prompt)
+            if self._preset_slots[idx] is not None:
+                btn.clicked.disconnect(self._preset_slots[idx])
+            slot = lambda _c=False, pr=full_prompt: self.viewport.prompt_input.setPlainText(pr)
+            self._preset_slots[idx] = slot
+            btn.clicked.connect(slot)
+
+    # --- INSPECTOR PAGE 1: COLOR GRADING + LIVE FILTER PREVIEWS ---
     def _build_tone_adjust_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
 
-        title = QLabel("🎚 Non-Destructive Tone & Color")
+        title = QLabel("Color Grading & Filters")
         title.setFont(QFont("Segoe UI", 13, QFont.Bold))
         lay.addWidget(title)
 
-        sub = QLabel("Real-time preview (<35 ms). Double-click any bar to reset it individually.")
+        sub = QLabel("Select a filter card or drag sliders. Double-click any bar to reset.")
         sub.setWordWrap(True)
         lay.addWidget(sub)
+
+        f_scroll = QScrollArea()
+        f_scroll.setFixedHeight(104)
+        f_scroll.setWidgetResizable(True)
+        f_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        f_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        f_scroll.setFrameShape(QFrame.NoFrame)
+        f_scroll.setStyleSheet("background: transparent;")
+
+        f_container = QWidget()
+        f_container.setStyleSheet("background: transparent;")
+        f_row = QHBoxLayout(f_container)
+        f_row.setContentsMargins(0, 0, 0, 4)
+        f_row.setSpacing(6)
+
+        self.filter_group = QButtonGroup(self)
+        self.filter_group.setExclusive(True)
+        for fname in FILTER_PRESETS:
+            fb = FilterCardButton(fname)
+            if fname == "Original":
+                fb.setChecked(True)
+            fb.clicked.connect(lambda _c=False, fn=fname: self._select_filter_preset(fn))
+            self.filter_group.addButton(fb)
+            f_row.addWidget(fb)
+            self.filter_thumbs[fname] = fb
+
+        f_scroll.setWidget(f_container)
+        lay.addWidget(f_scroll)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1777,7 +2915,7 @@ class ImikeepWindow(QMainWindow):
         inner.setStyleSheet("background: transparent;")
         s_lay = QVBoxLayout(inner)
         s_lay.setContentsMargins(0, 2, 6, 2)
-        s_lay.setSpacing(6)
+        s_lay.setSpacing(5)
 
         self.tone_sliders = {}
         tone_specs = [
@@ -1785,26 +2923,27 @@ class ImikeepWindow(QMainWindow):
             ("contrast", "Contrast", [(0.0, "#6b7280"), (0.5, "#334155"), (1.0, "#020617")]),
             ("highlights", "Highlights", [(0.0, "#475569"), (0.5, "#cbd5e1"), (1.0, "#fef08a")]),
             ("shadows", "Shadows", [(0.0, "#020617"), (0.5, "#334155"), (1.0, "#94a3b8")]),
+            ("whites", "Whites", [(0.0, "#64748b"), (0.5, "#e2e8f0"), (1.0, "#ffffff")]),
+            ("blacks", "Blacks", [(0.0, "#000000"), (0.5, "#1e293b"), (1.0, "#64748b")]),
             ("warmth", "Warmth (Temp)", [(0.0, "#2563eb"), (0.5, "#e2e8f0"), (0.78, "#f59e0b"), (1.0, "#92400e")]),
-            ("tint", "Tint (Green ↔ Magenta)", [(0.0, "#10b981"), (0.5, "#e2e8f0"), (1.0, "#d946ef")]),
-            ("vibrance", "Vibrance", [(0.0, "#64748b"), (0.35, "#06b6d4"), (0.7, "#10b981"), (1.0, "#f43f5e")]),
+            ("tint", "Tint (Green / Magenta)", [(0.0, "#10b981"), (0.5, "#e2e8f0"), (1.0, "#d946ef")]),
+            ("vibrance", "Vibrance", [(0.0, "#64748b"), (0.4, "#0ea5e9"), (0.75, "#6366f1"), (1.0, "#ec4899")]),
+            ("saturation", "Saturation", [(0.0, "#52525b"), (0.5, "#10b981"), (1.0, "#f43f5e")]),
+            ("clarity", "Clarity (Punch)", [(0.0, "#94a3b8"), (0.5, "#475569"), (1.0, "#0f172a")]),
             ("sharpness", "Sharpness", [(0.0, "#94a3b8"), (0.5, "#38bdf8"), (1.0, "#0284c7")]),
             ("vignette", "Studio Vignette", [(0.0, "#e2e8f0"), (0.5, "#475569"), (1.0, "#090d16")]),
         ]
         for key, label, stops in tone_specs:
-            hdr = QHBoxLayout()
             lbl = QLabel(f"{label}: 0%")
             lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
-            hdr.addWidget(lbl)
-            hdr.addStretch()
 
             sld = GradientSlider(stops=stops, default_val=0)
-            sld.setRange(-100 if key != "vignette" else 0, 100)
+            sld.setRange(-100 if key not in ("vignette", "clarity") else 0, 100)
             sld.setValue(0)
             sld.valueChanged.connect(lambda val, k=key, l=lbl, n=label: self._on_tone_slider_moved(k, val, l, n))
             sld.doubleClicked.connect(lambda k=key, n=label: self.toast.show_message(f"Reset {n} to 0%"))
 
-            s_lay.addLayout(hdr)
+            s_lay.addWidget(lbl)
             s_lay.addWidget(sld)
             self.tone_sliders[key] = (sld, lbl, label)
 
@@ -1814,12 +2953,12 @@ class ImikeepWindow(QMainWindow):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.reset_tone_btn = QPushButton("↺ Reset All Sliders")
+        self.reset_tone_btn = QPushButton("Reset All")
         self.reset_tone_btn.setMinimumHeight(38)
         self.reset_tone_btn.setCursor(Qt.PointingHandCursor)
         self.reset_tone_btn.clicked.connect(self._reset_tone_sliders)
 
-        self.commit_tone_btn = QPushButton("✓ Apply Tone")
+        self.commit_tone_btn = QPushButton("Apply Grade & Filter")
         self.commit_tone_btn.setMinimumHeight(38)
         self.commit_tone_btn.setCursor(Qt.PointingHandCursor)
         self.commit_tone_btn.clicked.connect(self._commit_tone_adjustments)
@@ -1829,67 +2968,158 @@ class ImikeepWindow(QMainWindow):
         lay.addLayout(btn_row)
         return page
 
-    # --- INSPECTOR PAGE 2: CUTOUT, BACKDROP PREVIEWS & CROP ---
+    # --- INSPECTOR PAGE 2: SMART CUTOUT, BRUSH & LOCKED CROP / EXPAND ---
     def _build_cutout_crop_page(self) -> QWidget:
         page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
 
-        title = QLabel("✂ Cutout, Backdrop & Framing")
+        outer_page_lay = QVBoxLayout(page)
+        outer_page_lay.setContentsMargins(0, 0, 0, 0)
+        outer_page_lay.addWidget(scroll)
+
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 4, 0)
+        lay.setSpacing(8)
+
+        title = QLabel("Cutout, Smart Brush & Crop")
         title.setFont(QFont("Segoe UI", 13, QFont.Bold))
         lay.addWidget(title)
 
-        # Wide primary Remove Background CTA
-        self.remove_bg_btn = QPushButton("✂ Remove Background (Transparent PNG)")
-        self.remove_bg_btn.setMinimumHeight(42)
+        self.remove_bg_btn = QPushButton("Auto Remove Background (PNG)")
+        self.remove_bg_btn.setMinimumHeight(38)
         self.remove_bg_btn.setCursor(Qt.PointingHandCursor)
         self.remove_bg_btn.clicked.connect(lambda: self.run_quick_tool("remove_bg"))
         lay.addWidget(self.remove_bg_btn)
 
-        bg_lbl = QLabel("Instant Studio Backdrops (Click to Apply):")
+        brush_box = QFrame()
+        brush_box.setObjectName("PromptCard")
+        bb_lay = QVBoxLayout(brush_box)
+        bb_lay.setContentsMargins(10, 8, 10, 8)
+        bb_lay.setSpacing(6)
+
+        bb_hdr = QLabel("Smart Object Brush (Auto-detects touched object):")
+        bb_hdr.setStyleSheet("font-size: 11px; font-weight: 700;")
+        bb_lay.addWidget(bb_hdr)
+
+        brush_btn_row = QHBoxLayout()
+        self.brush_restore_btn = QPushButton("Smart Keep")
+        self.brush_restore_btn.setCheckable(True)
+        self.brush_erase_btn = QPushButton("Smart Remove")
+        self.brush_erase_btn.setCheckable(True)
+        self.brush_off_btn = QPushButton("Pan / Off")
+        self.brush_off_btn.setCheckable(True)
+        self.brush_off_btn.setChecked(True)
+
+        self.brush_mode_group = QButtonGroup(self)
+        self.brush_mode_group.setExclusive(True)
+        for b, mode in ((self.brush_restore_btn, "restore"), (self.brush_erase_btn, "erase"), (self.brush_off_btn, "off")):
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, m=mode: self._set_mask_brush_mode(m))
+            self.brush_mode_group.addButton(b)
+            brush_btn_row.addWidget(b)
+        bb_lay.addLayout(brush_btn_row)
+
+        bs_row = QHBoxLayout()
+        self.brush_size_lbl = QLabel("Brush Size: 28px")
+        self.brush_size_slider = NoWheelSlider(Qt.Horizontal)
+        self.brush_size_slider.setRange(8, 80)
+        self.brush_size_slider.setValue(28)
+        self.brush_size_slider.valueChanged.connect(self._on_brush_size_changed)
+        bs_row.addWidget(self.brush_size_lbl)
+        bs_row.addWidget(self.brush_size_slider, stretch=1)
+        bb_lay.addLayout(bs_row)
+
+        bb_act_row = QHBoxLayout()
+        clear_mask_btn = QPushButton("Clear Strokes")
+        clear_mask_btn.setCursor(Qt.PointingHandCursor)
+        clear_mask_btn.clicked.connect(self._clear_brush_strokes)
+
+        self.apply_brush_cutout_btn = QPushButton("Apply Smart Cutout")
+        self.apply_brush_cutout_btn.setCursor(Qt.PointingHandCursor)
+        self.apply_brush_cutout_btn.clicked.connect(self._apply_brush_guided_cutout)
+        bb_act_row.addWidget(clear_mask_btn)
+        bb_act_row.addWidget(self.apply_brush_cutout_btn, stretch=1)
+        bb_lay.addLayout(bb_act_row)
+        lay.addWidget(brush_box)
+
+        bg_lbl = QLabel("Replace Background With:")
         bg_lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
         lay.addWidget(bg_lbl)
 
-        # 2-column grid of backdrop cards with visual color/gradient swatches
         bg_grid = QGridLayout()
-        bg_grid.setSpacing(6)
-        self.backdrop_btns = []
+        bg_grid.setSpacing(5)
         for idx, (b_name, b_param, c1, c2) in enumerate(BACKDROP_PRESETS):
             btn = QPushButton(f"  {b_name}")
-            btn.setIcon(create_swatch_icon(c1, c2, 18))
-            btn.setIconSize(QSize(18, 18))
-            btn.setMinimumHeight(36)
+            btn.setIcon(create_swatch_icon(c1, c2, 15))
+            btn.setIconSize(QSize(15, 15))
+            btn.setMinimumHeight(31)
             btn.setCursor(Qt.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, bp=b_param: self.run_quick_tool("replace_bg", bp))
             bg_grid.addWidget(btn, idx // 2, idx % 2)
-            self.backdrop_btns.append(btn)
         lay.addLayout(bg_grid)
 
-        self.bg_img_btn = QPushButton("🖼 Choose Custom Backdrop Image...")
-        self.bg_img_btn.setMinimumHeight(36)
+        self.bg_img_btn = QPushButton("Choose Custom Backdrop Image...")
+        self.bg_img_btn.setMinimumHeight(32)
         self.bg_img_btn.setCursor(Qt.PointingHandCursor)
         self.bg_img_btn.clicked.connect(self._pick_custom_backdrop)
         lay.addWidget(self.bg_img_btn)
 
-        crop_lbl = QLabel("Aspect-Ratio Crop & Transform:")
-        crop_lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        lay.addWidget(crop_lbl)
+        crop_box = QFrame()
+        crop_box.setObjectName("PromptCard")
+        cb_lay = QVBoxLayout(crop_box)
+        cb_lay.setContentsMargins(10, 8, 10, 8)
+        cb_lay.setSpacing(6)
+
+        crop_hdr = QLabel("Locked Crop Canvas & Expand:")
+        crop_hdr.setStyleSheet("font-size: 11px; font-weight: 700;")
+        cb_lay.addWidget(crop_hdr)
 
         crop_row = QHBoxLayout()
-        for r_txt in ("1:1", "4:5", "16:9"):
-            cb = QPushButton(f"Crop {r_txt}")
-            cb.setMinimumHeight(34)
+        crop_specs = [
+            ("1:1 Square", 1.0),
+            ("4:5 Portrait", 4.0 / 5.0),
+            ("16:9 Wide", 16.0 / 9.0),
+            ("Free", None),
+        ]
+        for r_txt, r_val in crop_specs:
+            cb = QPushButton(r_txt)
+            cb.setMinimumHeight(30)
             cb.setCursor(Qt.PointingHandCursor)
-            cb.clicked.connect(lambda _c=False, rt=r_txt: self.run_quick_tool("crop", rt))
+            cb.clicked.connect(lambda _c=False, rv=r_val, rt=r_txt: self._activate_locked_crop(rv, rt))
             crop_row.addWidget(cb)
-        lay.addLayout(crop_row)
+        cb_lay.addLayout(crop_row)
+
+        exp_row = QHBoxLayout()
+        self.expand_canvas_btn = QPushButton("+ Expand Canvas (+20%)")
+        self.expand_canvas_btn.setCursor(Qt.PointingHandCursor)
+        self.expand_canvas_btn.setToolTip("Enlarge canvas outward beyond the photo edges")
+        self.expand_canvas_btn.clicked.connect(self._expand_canvas_step)
+        exp_row.addWidget(self.expand_canvas_btn)
+        cb_lay.addLayout(exp_row)
+
+        crop_act_row = QHBoxLayout()
+        self.cancel_crop_btn = QPushButton("Cancel Crop")
+        self.cancel_crop_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_crop_btn.clicked.connect(self._cancel_crop_canvas)
+
+        self.apply_crop_btn = QPushButton("Apply Crop / Canvas")
+        self.apply_crop_btn.setCursor(Qt.PointingHandCursor)
+        self.apply_crop_btn.clicked.connect(self._commit_crop_canvas)
+        crop_act_row.addWidget(self.cancel_crop_btn)
+        crop_act_row.addWidget(self.apply_crop_btn, stretch=1)
+        cb_lay.addLayout(crop_act_row)
+        lay.addWidget(crop_box)
 
         tf_row = QHBoxLayout()
-        rot_btn = QPushButton("↻ Rotate 90°")
-        flip_btn = QPushButton("⇄ Flip Horizontal")
+        rot_btn = QPushButton("Rotate 90 Deg")
+        flip_btn = QPushButton("Flip Horizontal")
         for b in (rot_btn, flip_btn):
-            b.setMinimumHeight(34)
+            b.setMinimumHeight(32)
             b.setCursor(Qt.PointingHandCursor)
         rot_btn.clicked.connect(lambda: self.run_quick_tool("rotate"))
         flip_btn.clicked.connect(lambda: self.run_quick_tool("flip"))
@@ -1898,27 +3128,82 @@ class ImikeepWindow(QMainWindow):
         lay.addLayout(tf_row)
 
         lay.addStretch()
+        scroll.setWidget(inner)
         return page
 
-    # --- INSPECTOR PAGE 3: LOCAL MODELS & STORAGE ---
-    def _build_models_page(self, ram_gb: float, gpu_name: str) -> QWidget:
+    # --- INSPECTOR PAGE 3: SETTINGS & LOCAL MODELS ---
+    def _build_settings_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        title = QLabel("📦 Local Models & Hardware")
+        title = QLabel("Settings & Local Models")
         title.setFont(QFont("Segoe UI", 13, QFont.Bold))
         lay.addWidget(title)
 
-        self.hw_label = QLabel(f"PC: {ram_gb} GB RAM | {gpu_name}\nEngine: {self.engine_tag}")
+        ui_box = QFrame()
+        ui_box.setObjectName("PromptCard")
+        ui_lay = QVBoxLayout(ui_box)
+        ui_lay.setContentsMargins(10, 10, 10, 10)
+        ui_lay.setSpacing(8)
+
+        ui_hdr = QLabel("Appearance & Workspace")
+        ui_hdr.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        ui_lay.addWidget(ui_hdr)
+
+        theme_row = QHBoxLayout()
+        theme_lbl = QLabel("Studio Theme:")
+        self.theme_dark_btn = QPushButton("Dark")
+        self.theme_dark_btn.setCheckable(True)
+        self.theme_dark_btn.setChecked(True)
+        self.theme_white_btn = QPushButton("White")
+        self.theme_white_btn.setCheckable(True)
+
+        self.theme_btn_group = QButtonGroup(self)
+        self.theme_btn_group.setExclusive(True)
+        self.theme_btn_group.addButton(self.theme_dark_btn)
+        self.theme_btn_group.addButton(self.theme_white_btn)
+
+        self.theme_dark_btn.clicked.connect(lambda: self.set_theme("dark"))
+        self.theme_white_btn.clicked.connect(lambda: self.set_theme("white"))
+
+        theme_row.addWidget(theme_lbl)
+        theme_row.addStretch()
+        theme_row.addWidget(self.theme_dark_btn)
+        theme_row.addWidget(self.theme_white_btn)
+        ui_lay.addLayout(theme_row)
+
+        mode_row = QHBoxLayout()
+        mode_lbl = QLabel("Control Labels:")
+        self.mode_toggle_btn = QPushButton("Pro Mode")
+        self.mode_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.mode_toggle_btn.clicked.connect(self.toggle_user_mode)
+        mode_row.addWidget(mode_lbl)
+        mode_row.addStretch()
+        mode_row.addWidget(self.mode_toggle_btn)
+        ui_lay.addLayout(mode_row)
+        lay.addWidget(ui_box)
+
+        mdl_hdr = QLabel("Local AI Models & Hardware")
+        mdl_hdr.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        lay.addWidget(mdl_hdr)
+
+        rec_idx = recommend_model_index(self.ram_gb)
+        rec_name = MODELS_CATALOG[rec_idx]["name"]
+        self.hw_label = QLabel(
+            f"Detected Hardware: {self.ram_gb} GB RAM | {self.gpu_name}\n"
+            f"Inference Engine: {self.engine_tag}\n"
+            f"Recommended for Your PC: {rec_name}"
+        )
         self.hw_label.setWordWrap(True)
         lay.addWidget(self.hw_label)
 
         self.model_combo = QComboBox()
-        for m in MODELS_CATALOG:
-            self.model_combo.addItem(m["name"])
-        self.model_combo.setCurrentIndex(1 if ram_gb >= 16 else 0)
+        for i, m in enumerate(MODELS_CATALOG):
+            prefix = "[Recommended] " if i == rec_idx else ""
+            self.model_combo.addItem(f"{prefix}{m['name']}")
+        self.model_combo.setCurrentIndex(rec_idx)
         self.model_combo.currentIndexChanged.connect(self.update_model_info)
         lay.addWidget(self.model_combo)
 
@@ -1926,8 +3211,8 @@ class ImikeepWindow(QMainWindow):
         self.model_info.setWordWrap(True)
         lay.addWidget(self.model_info)
 
-        self.dl_model_btn = QPushButton("Verify / Download Model")
-        self.dl_model_btn.setMinimumHeight(38)
+        self.dl_model_btn = QPushButton("Download Selected Model")
+        self.dl_model_btn.setMinimumHeight(40)
         self.dl_model_btn.setCursor(Qt.PointingHandCursor)
         self.dl_model_btn.clicked.connect(self.handle_verify_or_download)
         lay.addWidget(self.dl_model_btn)
@@ -1946,130 +3231,91 @@ class ImikeepWindow(QMainWindow):
         return page
 
     def switch_inspector_page(self, idx: int):
+        if idx != 2:
+            if self.viewport.brush_mode != "off":
+                self.brush_off_btn.setChecked(True)
+                self.viewport.set_brush_mode("off")
+            if self.viewport.crop_active:
+                self.viewport.cancel_crop_mode()
         self.inspector_stack.setCurrentIndex(idx)
         self.stack_fade_anim.stop()
-        self.stack_fade_anim.setStartValue(0.25)
+        self.stack_fade_anim.setStartValue(0.30)
         self.stack_fade_anim.setEndValue(1.0)
         self.stack_fade_anim.start()
 
     def toggle_user_mode(self):
         self.simple_mode = not self.simple_mode
-        self.mode_toggle_btn.setText("Mode: Simple" if self.simple_mode else "Mode: Pro")
+        self.mode_toggle_btn.setText("Simple Mode" if self.simple_mode else "Pro Mode")
+        rec_idx = recommend_model_index(self.ram_gb)
         for i, m in enumerate(MODELS_CATALOG):
-            self.model_combo.setItemText(i, m["simple_name"] if self.simple_mode else m["name"])
+            prefix = "[Recommended] " if i == rec_idx else ""
+            self.model_combo.setItemText(i, f"{prefix}{m['simple_name'] if self.simple_mode else m['name']}")
         self._on_strength_changed(self.strength_slider.value())
-        self.toast.show_message("Switched to Simple Beginner Labels" if self.simple_mode else "Switched to Pro Technical Labels")
+        self.toast.show_message("Switched to Simple Labels" if self.simple_mode else "Switched to Pro Labels")
 
     def _on_strength_changed(self, v: int):
         if self.simple_mode:
-            desc = "Subtle Touch-up" if v < 40 else ("Balanced Edit" if v < 70 else "Strong Restyle")
+            desc = "Subtle" if v < 40 else ("Balanced" if v < 70 else "Strong")
             self.strength_label.setText(f"Edit Intensity: {desc} ({v}%)")
         else:
             self.strength_label.setText(f"Edit Strength: {v}%")
 
-    def cycle_theme(self):
-        order = ["aurora", "sunset", "cyber", "light", "contrast"]
-        self.theme_mode = order[(order.index(self.theme_mode) + 1) % len(order)]
+    def set_theme(self, mode: str):
+        self.theme_mode = "white" if mode == "white" else "dark"
+        self.theme_dark_btn.setChecked(self.theme_mode == "dark")
+        self.theme_white_btn.setChecked(self.theme_mode == "white")
         self.apply_theme()
 
     def apply_theme(self):
-        if self.theme_mode == "aurora":
-            bg_win = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #070b14, stop:0.5 #0d1628, stop:1 #13112b)"
-            bg_card = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #131d31, stop:1 #0d1422)"
-            border_card = "#283854"
-            bg_input = "#19243b"
-            border_input = "#384c70"
-            text_primary = "#f8fafc"
-            text_muted = "#94a3b8"
-            badge_bg = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #065f46, stop:1 #0e7490)"
-            badge_fg = "#a7f3d0"
-            sec_btn = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1e293b, stop:1 #162033)"
-            sec_hover = "#273652"
-            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:0.5 #06b6d4, stop:1 #3b82f6)"
-            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #34d399, stop:0.5 #22d3ee, stop:1 #60a5fa)"
-            accent_border = "#38bdf8"
-            self.theme_btn.setText("🎨 Theme: Aurora")
-        elif self.theme_mode == "sunset":
-            bg_win = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #140b18, stop:0.5 #241123, stop:1 #2b141a)"
-            bg_card = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #261529, stop:1 #1a0f1d)"
-            border_card = "#52284a"
-            bg_input = "#331b36"
-            border_input = "#6b345c"
-            text_primary = "#fff7ed"
-            text_muted = "#fed7aa"
-            badge_bg = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #9a3412, stop:1 #be185d)"
-            badge_fg = "#ffedd5"
-            sec_btn = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #3b1d3e, stop:1 #2a142d)"
-            sec_hover = "#4e2652"
-            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #f97316, stop:0.5 #ec4899, stop:1 #a855f7)"
-            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #fb923c, stop:0.5 #f472b6, stop:1 #c084fc)"
-            accent_border = "#f472b6"
-            self.theme_btn.setText("🎨 Theme: Sunset")
-        elif self.theme_mode == "cyber":
-            bg_win = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #090514, stop:1 #160b2e)"
-            bg_card = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #190e36, stop:1 #100824)"
-            border_card = "#4c1d95"
-            bg_input = "#23144a"
-            border_input = "#6d28d9"
-            text_primary = "#f5f3ff"
-            text_muted = "#c4b5fd"
-            badge_bg = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5b21b6, stop:1 #0284c7)"
-            badge_fg = "#e0f2fe"
-            sec_btn = "#261652"
-            sec_hover = "#351f70"
-            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8b5cf6, stop:0.5 #ec4899, stop:1 #06b6d4)"
-            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #a78bfa, stop:0.5 #f472b6, stop:1 #22d3ee)"
-            accent_border = "#a78bfa"
-            self.theme_btn.setText("🎨 Theme: Cyber")
-        elif self.theme_mode == "light":
-            bg_win = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #eef2ff, stop:1 #e0f2fe)"
-            bg_card = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #f8fafc)"
+        if self.theme_mode == "white":
+            bg_win = "#f1f5f9"
+            bg_card = "#ffffff"
             border_card = "#cbd5e1"
-            bg_input = "#f1f5f9"
+            bg_input = "#f8fafc"
             border_input = "#94a3b8"
             text_primary = "#0f172a"
             text_muted = "#475569"
-            badge_bg = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #d1fae5, stop:1 #e0f2fe)"
-            badge_fg = "#047857"
+            badge_bg = "#e0e7ff"
+            badge_fg = "#3730a3"
             sec_btn = "#f1f5f9"
             sec_hover = "#e2e8f0"
-            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #0284c7)"
-            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #0ea5e9)"
-            accent_border = "#0284c7"
-            self.theme_btn.setText("🎨 Theme: Daylight")
-        else:  # High-Contrast Accessibility Mode
-            bg_win = "#000000"
-            bg_card = "#09090b"
-            border_card = "#ffffff"
-            bg_input = "#18181b"
-            border_input = "#facc15"
-            text_primary = "#ffffff"
-            text_muted = "#fde047"
-            badge_bg = "#064e3b"
-            badge_fg = "#6ee7b7"
-            sec_btn = "#18181b"
-            sec_hover = "#27272a"
-            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #047857)"
-            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #059669)"
-            accent_border = "#facc15"
-            self.theme_btn.setText("🎨 Theme: Contrast")
+            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f46e5, stop:1 #0284c7)"
+            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #0ea5e9)"
+            accent_border = "#4f46e5"
+            nav_icon_col = "#1e293b"
+        else:
+            bg_win = "#0b0d11"
+            bg_card = "#131720"
+            border_card = "#232938"
+            bg_input = "#191e2b"
+            border_input = "#2e374d"
+            text_primary = "#f8fafc"
+            text_muted = "#94a3b8"
+            badge_bg = "#172033"
+            badge_fg = "#93c5fd"
+            sec_btn = "#1b202e"
+            sec_hover = "#252c3f"
+            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #0ea5e9)"
+            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #818cf8, stop:1 #38bdf8)"
+            accent_border = "#6366f1"
+            nav_icon_col = "#e2e8f0"
 
         self.setStyleSheet(f"""
-            QMainWindow {{ background: {bg_win}; }}
+            QMainWindow {{ background-color: {bg_win}; }}
             QFrame#CardPanel {{
-                background: {bg_card};
-                border: 1.5px solid {border_card};
-                border-radius: 14px;
+                background-color: {bg_card};
+                border: 1px solid {border_card};
+                border-radius: 13px;
             }}
             QFrame#PromptCard {{
-                background: {bg_input};
-                border: 1.5px solid {accent_border};
-                border-radius: 12px;
+                background-color: {bg_input};
+                border: 1px solid {border_input};
+                border-radius: 10px;
             }}
             QLabel {{ color: {text_primary}; border: none; background: transparent; }}
             QCheckBox {{ color: {text_primary}; font-size: 11px; font-weight: 600; }}
-            QPushButton {{
-                background: {sec_btn};
+            QPushButton, QToolButton {{
+                background-color: {sec_btn};
                 color: {text_primary};
                 border: 1px solid {border_input};
                 border-radius: 8px;
@@ -2077,45 +3323,36 @@ class ImikeepWindow(QMainWindow):
                 font-size: 11px;
                 font-weight: 600;
             }}
-            QPushButton:hover {{
+            QPushButton:hover, QToolButton:hover {{
                 background-color: {sec_hover};
-                border: 1.5px solid {accent_border};
+                border: 1px solid {accent_border};
             }}
-            QPushButton:focus {{
-                border: 2px solid {accent_border};
-            }}
-            QPushButton:checked {{
+            QPushButton:checked, QToolButton:checked {{
                 background: {primary_grad};
                 color: #ffffff;
-                border: 1.5px solid #ffffff;
+                border: 1px solid {accent_border};
             }}
             QPushButton:disabled {{ opacity: 0.45; }}
-            QComboBox, QSpinBox, QPlainTextEdit {{
+            QComboBox {{
                 background-color: {bg_input};
                 color: {text_primary};
                 border: 1px solid {border_input};
                 border-radius: 8px;
                 padding: 6px 9px;
-                font-size: 12px;
-                font-weight: 500;
-            }}
-            QPlainTextEdit {{
-                border: none;
-                padding: 2px;
-            }}
-            QComboBox:focus, QSpinBox:focus {{
-                border: 2px solid {accent_border};
+                font-size: 11px;
+                font-weight: 600;
             }}
             QComboBox QAbstractItemView {{
-                background-color: #151d2e;
-                color: #f8fafc;
-                selection-background-color: #059669;
+                background-color: {bg_card};
+                color: {text_primary};
+                selection-background-color: #4f46e5;
+                selection-color: #ffffff;
             }}
             QProgressBar {{
                 background-color: {bg_input};
                 border: 1px solid {border_input};
                 border-radius: 7px;
-                height: 15px;
+                height: 14px;
                 text-align: center;
                 font-size: 10px;
                 font-weight: bold;
@@ -2128,21 +3365,32 @@ class ImikeepWindow(QMainWindow):
         """)
 
         primary_btn_css = (
-            f"QPushButton {{ background: {primary_grad}; color: #ffffff; border: 1.5px solid {accent_border}; "
-            f"font-weight: bold; font-size: 12px; padding: 10px 14px; border-radius: 9px; }} "
+            f"QPushButton {{ background: {primary_grad}; color: #ffffff; border: 1px solid {accent_border}; "
+            f"font-weight: 700; font-size: 12px; padding: 9px 14px; border-radius: 9px; }} "
             f"QPushButton:hover {{ background: {primary_hover}; }}"
         )
-        self.privacy_pill.setStyleSheet(f"background: {badge_bg}; color: {badge_fg}; padding: 5px 11px; border-radius: 9px; font-weight: bold; font-size: 11px;")
+        self.privacy_pill.setStyleSheet(f"background: {badge_bg}; color: {badge_fg}; padding: 5px 10px; border-radius: 8px; font-weight: 600; font-size: 11px;")
         self.save_top_btn.setStyleSheet(primary_btn_css)
-        self.run_btn.setStyleSheet(primary_btn_css)
         self.commit_tone_btn.setStyleSheet(primary_btn_css)
         self.remove_bg_btn.setStyleSheet(primary_btn_css)
+        self.apply_brush_cutout_btn.setStyleSheet(primary_btn_css)
+        self.apply_crop_btn.setStyleSheet(primary_btn_css)
+        self.dl_model_btn.setStyleSheet(primary_btn_css)
         self.cancel_btn.setStyleSheet("background: #b91c1c; color: #ffffff; font-weight: bold; border-radius: 7px; padding: 6px 10px;")
         self.status_label.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
-        self.hw_label.setStyleSheet(f"background: {bg_input}; color: {text_primary}; padding: 8px; border-radius: 8px; font-size: 11px;")
+        self.hw_label.setStyleSheet(f"background: {bg_input}; color: {text_primary}; padding: 9px; border-radius: 8px; font-size: 11px;")
         self.model_info.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
         for fl in (self.footer_res_lbl, self.footer_engine_lbl, self.footer_ram_lbl):
             fl.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
+
+        for nb, ikind in zip(self.nav_btns, ("studio", "tone", "cutout", "settings")):
+            nb.setIcon(create_ui_icon(ikind, nav_icon_col, 20))
+
+        for fb in self.filter_thumbs.values():
+            fb.apply_theme(self.theme_mode)
+
+        self.viewport.apply_theme(self.theme_mode)
+        self.toast.apply_theme(self.theme_mode)
 
     def _update_ram_footer(self):
         vm = psutil.virtual_memory()
@@ -2150,13 +3398,22 @@ class ImikeepWindow(QMainWindow):
         tot_gb = round(vm.total / (1024 ** 3), 1)
         self.footer_ram_lbl.setText(f"RAM: {used_gb}/{tot_gb} GB ({int(vm.percent)}%)")
 
+    def _refresh_recent_combo(self):
+        rc = self.viewport.recent_combo
+        rc.blockSignals(True)
+        rc.clear()
+        rc.addItem("Recent Prompts...")
+        for item in self.recent_prompts:
+            rc.addItem(item)
+        rc.blockSignals(False)
+
     def _pick_recent_prompt(self, idx: int):
         if idx > 0:
-            self.prompt_input.setPlainText(self.recent_combo.itemText(idx))
-            self.recent_combo.setCurrentIndex(0)
+            self.viewport.prompt_input.setPlainText(self.viewport.recent_combo.itemText(idx))
+            self.viewport.recent_combo.setCurrentIndex(0)
 
     def _record_recent_prompt(self, prompt_txt: str):
-        p = prompt_txt.strip()
+        p = sanitize_prompt(prompt_txt)
         if not p:
             return
         if p in self.recent_prompts:
@@ -2164,44 +3421,167 @@ class ImikeepWindow(QMainWindow):
         self.recent_prompts.insert(0, p)
         self.recent_prompts = self.recent_prompts[:15]
         save_config({"recent_prompts": self.recent_prompts})
-        self.recent_combo.blockSignals(True)
-        self.recent_combo.clear()
-        self.recent_combo.addItem("🕘 Recent prompts...")
-        for item in self.recent_prompts:
-            self.recent_combo.addItem(item)
-        self.recent_combo.blockSignals(False)
+        self._refresh_recent_combo()
 
-    # --- TONE SLIDERS ---
+    # --- LOCKED CROP & CANVAS EXPANSION HANDLERS ---
+    def _activate_locked_crop(self, aspect_ratio: float | None, label: str):
+        active = self.edited_image or self.current_image
+        if not active:
+            self.toast.show_message("Open a photo first to crop or expand canvas")
+            return
+        self.brush_off_btn.setChecked(True)
+        self.viewport.set_brush_mode("off")
+        self.viewport.start_crop_mode(aspect_ratio)
+        self.toast.show_message(f"Crop frame active ({label}) - drag corners or move box")
+
+    def _expand_canvas_step(self):
+        active = self.edited_image or self.current_image
+        if not active:
+            self.toast.show_message("Open a photo first to expand canvas")
+            return
+        self.viewport.expand_crop_canvas_bounds(0.14)
+        self.toast.show_message("Expanded canvas outward - click Apply Crop / Canvas when ready")
+
+    def _cancel_crop_canvas(self):
+        self.viewport.cancel_crop_mode()
+        self.toast.show_message("Exited crop mode")
+
+    def _commit_crop_canvas(self):
+        active = self.edited_image or self.current_image
+        if not active or not self.viewport.crop_active:
+            self.toast.show_message("Select a crop ratio first")
+            return
+        crop_box = self.viewport.get_crop_pixel_box()
+        if not crop_box:
+            return
+
+        with Image.open(active) as im:
+            iw, ih = im.width, im.height
+
+        left, top, right, bottom = crop_box
+        has_transparent_expansion = (left < 0) or (top < 0) or (right > iw) or (bottom > ih)
+        fill_transparent = False
+
+        if has_transparent_expansion:
+            msg_box = QMessageBox(self)
+            msg_box.setWindowTitle("Expand Photo / Fill Transparent Area")
+            msg_box.setText(
+                "The canvas is larger than the original photo, creating empty transparent space around the edges."
+            )
+            msg_box.setInformativeText(
+                "Would you like to AI-Expand (content-aware fill) the transparent area to extend the photo, or keep it transparent?"
+            )
+            btn_expand = msg_box.addButton("Expand Photo (Fill Transparent)", QMessageBox.AcceptRole)
+            btn_keep = msg_box.addButton("Keep Transparent", QMessageBox.DestructiveRole)
+            btn_cancel = msg_box.addButton("Cancel", QMessageBox.RejectRole)
+            msg_box.exec()
+
+            clicked = msg_box.clickedButton()
+            if clicked == btn_cancel:
+                return
+            fill_transparent = (clicked == btn_expand)
+
+        self.viewport.cancel_crop_mode()
+        self._start_worker(
+            source_path=active,
+            quick_tool="crop",
+            crop_box=crop_box,
+            fill_transparent=fill_transparent,
+        )
+
+    # --- SMART OBJECT BRUSH HANDLERS ---
+    def _set_mask_brush_mode(self, mode: str):
+        if mode != "off" and not (self.edited_image or self.current_image):
+            self.brush_off_btn.setChecked(True)
+            self.toast.show_message("Open a photo first to use Smart Brush")
+            return
+        self.viewport.set_brush_mode(mode, self.brush_size_slider.value())
+        if mode == "restore":
+            self.toast.show_message("Brush on an object to auto-detect and keep it")
+        elif mode == "erase":
+            self.toast.show_message("Brush on any object/background to auto-detect and remove it")
+
+    def _on_brush_size_changed(self, val: int):
+        self.brush_size_lbl.setText(f"Brush Size: {val}px")
+        self.viewport.brush_radius = val
+        self.viewport.update()
+
+    def _clear_brush_strokes(self):
+        self.viewport.clear_scribble_mask()
+        self.toast.show_message("Cleared brush mask strokes")
+
+    def _apply_brush_guided_cutout(self):
+        src = self.subject_source_image or self.edited_image or self.current_image
+        if not src:
+            self.toast.show_message("Open a photo first")
+            return
+        scribble = self.viewport.get_scribble_mask()
+        self.brush_off_btn.setChecked(True)
+        self.viewport.set_brush_mode("off")
+        self._start_worker(source_path=src, quick_tool="remove_bg", scribble_mask=scribble)
+
+    # --- LIVE FILTER PREVIEWS & TONE SLIDERS ---
+    def _refresh_filter_previews(self):
+        src = self.edited_image or self.current_image
+        if src and Path(src).exists():
+            with Image.open(src) as im:
+                base = ImageOps.fit(im.convert("RGB"), (78, 52), method=Image.Resampling.LANCZOS)
+        else:
+            base = Image.new("RGB", (78, 52))
+            draw = ImageDraw.Draw(base)
+            for xx in range(78):
+                draw.line([(xx, 0), (xx, 52)], fill=(int(45 + xx * 2.3), int(95 + xx * 1.3), int(185 - xx * 1.4)))
+
+        for fname, btn in self.filter_thumbs.items():
+            filtered = apply_color_filter(base, fname)
+            pix = pil_rgb_to_qpixmap(filtered)
+            btn.setIcon(QIcon(pix))
+            btn.setIconSize(QSize(78, 52))
+
+    def _select_filter_preset(self, fname: str):
+        self.active_filter = fname
+        self._update_live_tone_preview()
+
     def _on_tone_slider_moved(self, key: str, val: int, lbl: QLabel, name: str):
         lbl.setText(f"{name}: {val:+d}%" if val != 0 else f"{name}: 0%")
+        self._update_live_tone_preview()
+
+    def _update_live_tone_preview(self):
         active_src = self.edited_image or self.current_image
         if not active_src or not Path(active_src).exists():
             return
-        img = Image.open(active_src)
-        adjusted = apply_tone_adjustments(
-            img,
-            exposure=self.tone_sliders["exposure"][0].value() / 100.0,
-            contrast=self.tone_sliders["contrast"][0].value() / 100.0,
-            highlights=self.tone_sliders["highlights"][0].value() / 100.0,
-            shadows=self.tone_sliders["shadows"][0].value() / 100.0,
-            warmth=self.tone_sliders["warmth"][0].value() / 100.0,
-            tint=self.tone_sliders["tint"][0].value() / 100.0,
-            vibrance=self.tone_sliders["vibrance"][0].value() / 100.0,
-            sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
-            vignette=self.tone_sliders["vignette"][0].value() / 100.0,
-        )
-        data = adjusted.tobytes("raw", "RGBA")
-        qimg = QImage(data, adjusted.width, adjusted.height, QImage.Format_RGBA8888)
-        self.viewport.set_live_preview_pixmap(QPixmap.fromImage(qimg))
+        with Image.open(active_src) as im:
+            adjusted = apply_tone_adjustments(
+                im,
+                exposure=self.tone_sliders["exposure"][0].value() / 100.0,
+                contrast=self.tone_sliders["contrast"][0].value() / 100.0,
+                highlights=self.tone_sliders["highlights"][0].value() / 100.0,
+                shadows=self.tone_sliders["shadows"][0].value() / 100.0,
+                whites=self.tone_sliders["whites"][0].value() / 100.0,
+                blacks=self.tone_sliders["blacks"][0].value() / 100.0,
+                warmth=self.tone_sliders["warmth"][0].value() / 100.0,
+                tint=self.tone_sliders["tint"][0].value() / 100.0,
+                vibrance=self.tone_sliders["vibrance"][0].value() / 100.0,
+                saturation=self.tone_sliders["saturation"][0].value() / 100.0,
+                clarity=self.tone_sliders["clarity"][0].value() / 100.0,
+                sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
+                vignette=self.tone_sliders["vignette"][0].value() / 100.0,
+                filter_name=self.active_filter,
+            )
+        self.viewport.set_live_preview_pixmap(pil_rgba_to_qpixmap(adjusted))
 
-    def _reset_tone_sliders(self):
+    def _reset_tone_sliders(self, silent: bool = False):
         for k, (sld, lbl, name) in self.tone_sliders.items():
             sld.blockSignals(True)
             sld.setValue(0)
             lbl.setText(f"{name}: 0%")
             sld.blockSignals(False)
+        self.active_filter = "Original"
+        if "Original" in self.filter_thumbs:
+            self.filter_thumbs["Original"].setChecked(True)
         self.viewport.set_live_preview_pixmap(None)
-        self.toast.show_message("All tone sliders reset to 0%")
+        if not silent:
+            self.toast.show_message("Reset all sliders and filters")
 
     def _commit_tone_adjustments(self):
         active_src = self.edited_image or self.current_image
@@ -2209,36 +3589,40 @@ class ImikeepWindow(QMainWindow):
             return
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
         out_path = str((SESSION_DIR / f"tone_{int(time.time() * 1000)}.png").resolve())
-        adjusted = apply_tone_adjustments(
-            Image.open(active_src),
-            exposure=self.tone_sliders["exposure"][0].value() / 100.0,
-            contrast=self.tone_sliders["contrast"][0].value() / 100.0,
-            highlights=self.tone_sliders["highlights"][0].value() / 100.0,
-            shadows=self.tone_sliders["shadows"][0].value() / 100.0,
-            warmth=self.tone_sliders["warmth"][0].value() / 100.0,
-            tint=self.tone_sliders["tint"][0].value() / 100.0,
-            vibrance=self.tone_sliders["vibrance"][0].value() / 100.0,
-            sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
-            vignette=self.tone_sliders["vignette"][0].value() / 100.0,
-        )
-        adjusted.save(out_path)
-        for k, (sld, lbl, name) in self.tone_sliders.items():
-            sld.blockSignals(True)
-            sld.setValue(0)
-            lbl.setText(f"{name}: 0%")
-            sld.blockSignals(False)
-        self.viewport.set_live_preview_pixmap(None)
+        with Image.open(active_src) as im:
+            adjusted = apply_tone_adjustments(
+                im,
+                exposure=self.tone_sliders["exposure"][0].value() / 100.0,
+                contrast=self.tone_sliders["contrast"][0].value() / 100.0,
+                highlights=self.tone_sliders["highlights"][0].value() / 100.0,
+                shadows=self.tone_sliders["shadows"][0].value() / 100.0,
+                whites=self.tone_sliders["whites"][0].value() / 100.0,
+                blacks=self.tone_sliders["blacks"][0].value() / 100.0,
+                warmth=self.tone_sliders["warmth"][0].value() / 100.0,
+                tint=self.tone_sliders["tint"][0].value() / 100.0,
+                vibrance=self.tone_sliders["vibrance"][0].value() / 100.0,
+                saturation=self.tone_sliders["saturation"][0].value() / 100.0,
+                clarity=self.tone_sliders["clarity"][0].value() / 100.0,
+                sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
+                vignette=self.tone_sliders["vignette"][0].value() / 100.0,
+                filter_name=self.active_filter,
+            )
+        adjusted.save(out_path, "PNG")
+        self._reset_tone_sliders(silent=True)
         self.edited_image = out_path
+        self.subject_source_image = out_path
+        self.cutout_rgba_path = None
         self._push_history(out_path)
         self.viewport.set_images(self.current_image, self.edited_image)
-        self.toast.show_message("Tone adjustments saved to history")
+        self._refresh_filter_previews()
+        self.toast.show_message("Applied color grade and filter")
 
     def _pick_custom_backdrop(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose Custom Backdrop Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
-        if path:
+        if path and is_safe_image_path(path):
             self.run_quick_tool("replace_bg", f"image:{path}")
 
-    # --- MODEL MANAGEMENT ---
+    # --- SINGLE-MODEL DOWNLOAD & STORAGE MANAGEMENT ---
     def change_models_folder(self):
         global MODELS_DIR
         chosen = QFileDialog.getExistingDirectory(self, "Choose Folder to Store Local AI Models", str(MODELS_DIR))
@@ -2248,60 +3632,45 @@ class ImikeepWindow(QMainWindow):
             self.update_model_info()
             self.toast.show_message(f"Models folder set to {MODELS_DIR}")
 
-    def check_first_run_model(self):
-        m = MODELS_CATALOG[self.model_combo.currentIndex()]
-        if not m.get("files"):
-            return
-        if is_model_installed(m):
-            self.progress_bar.setValue(100)
-            self.status_label.setText(f"✓ {m['id']} verified locally.")
-            return
-        self.prompt_download_model(m)
-
     def handle_verify_or_download(self):
-        m = MODELS_CATALOG[self.model_combo.currentIndex()]
-        if not m.get("files"):
+        selected_model = MODELS_CATALOG[self.model_combo.currentIndex()]
+        if not selected_model.get("files"):
             self.progress_bar.setValue(100)
-            self.toast.show_message("Tier 1 is built-in and ready offline!")
+            self.toast.show_message("Built-in engine requires zero download.")
             return
-        if is_model_installed(m):
+        if is_model_installed(selected_model):
             self.progress_bar.setValue(100)
-            self.toast.show_message("Model verified locally! Ready 100% offline.")
+            self.toast.show_message(f"{selected_model['id']} is already installed locally.")
             self.update_model_info()
             return
-        self.prompt_download_model(m)
 
-    def prompt_download_model(self, m: dict):
         free_gb = get_free_gb(MODELS_DIR)
         reply = QMessageBox.question(
             self,
-            "Model Not Found Locally",
-            f"The selected AI model is not installed on this PC yet:\n\n"
-            f"• Model: {m['name']}\n"
-            f"• Size: {m['size']} (Free, no API key required)\n"
-            f"• Target Folder: {MODELS_DIR} ({free_gb} GB free)\n\n"
-            f"Would you like to download it from the internet now?\n"
-            f"(Once downloaded, you can turn off Wi-Fi and work 100% offline.)",
+            "Download Selected Model",
+            f"Download this model to your PC?\n\n"
+            f"- Model: {selected_model['name']}\n"
+            f"- Download Size: {selected_model['size']}\n"
+            f"- Folder: {MODELS_DIR} ({free_gb} GB free)",
             QMessageBox.Yes | QMessageBox.No
         )
         if reply != QMessageBox.Yes:
-            self.status_label.setText("Download skipped. Instant Studio Tools remain ready offline.")
             return
 
         if not has_internet_connection():
             QMessageBox.warning(
                 self,
-                "Wi-Fi / Internet Is Off",
-                "Please turn ON your Wi-Fi to download the AI model once.\n"
-                "Once downloaded, you can turn OFF your Wi-Fi and edit images 100% locally."
+                "Internet Connection Needed Once",
+                "Connect to the internet once to download this model. "
+                "Once downloaded, you can work 100% offline."
             )
             return
 
         self.dl_model_btn.setEnabled(False)
-        self.run_btn.setEnabled(False)
+        self.viewport.dock_run_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.progress_bar.setValue(0)
-        self.dl_worker = DownloadWorker(m)
+        self.dl_worker = DownloadWorker(selected_model)
         self.dl_worker.progress.connect(self.on_progress)
         self.dl_worker.finished.connect(self.on_dl_finished)
         self.dl_worker.start()
@@ -2310,17 +3679,20 @@ class ImikeepWindow(QMainWindow):
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
         installed = is_model_installed(m) and bool(m.get("files"))
         free_gb = get_free_gb(MODELS_DIR)
-        cached_tag = " [✓ Installed]" if installed else f" [{free_gb} GB free]"
-        self.dl_model_btn.setText("✓ Verified Locally" if installed else "Verify / Download Model")
-        self.model_info.setText(f"{m['size']}{cached_tag} | {m['license']}\n{m['desc']}")
+        cached_tag = " [Installed Locally]" if installed else f" [{free_gb} GB free]"
+        if not m.get("files"):
+            self.dl_model_btn.setText("Built-in & Ready Offline")
+        else:
+            self.dl_model_btn.setText("Installed Locally" if installed else f"Download Model ({m['size']})")
+        self.model_info.setText(f"Size: {m['size']}{cached_tag} | {m['license']}\n{m['desc']}")
 
     def on_dl_finished(self, ok: bool, reason: str):
         self.dl_model_btn.setEnabled(True)
-        self.run_btn.setEnabled(True)
+        self.viewport.dock_run_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
         self.update_model_info()
         if ok:
-            self.toast.show_message("Model installed locally! Offline ready.")
+            self.toast.show_message("Selected model installed locally")
 
     def cancel_active_task(self):
         if self.dl_worker and self.dl_worker.isRunning():
@@ -2333,20 +3705,15 @@ class ImikeepWindow(QMainWindow):
     # --- IMAGE LOADING, CLIPBOARD & HISTORY ---
     def open_photo(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select Local Photo", "", "Images (*.png *.jpg *.jpeg *.webp)")
-        if path:
+        if path and is_safe_image_path(path):
             self.load_image_path(path)
-
-    def load_sample_portrait(self):
-        sample_path = create_builtin_sample_portrait()
-        self.load_image_path(sample_path)
-        self.toast.show_message("Loaded built-in sample portrait")
 
     def focus_generate_mode(self):
         self.clear_canvas()
         self.nav_btns[0].setChecked(True)
         self.switch_inspector_page(0)
-        self.prompt_input.setFocus()
-        self.toast.show_message("Enter a prompt on the right and click Generate")
+        self.viewport.prompt_input.setFocus()
+        self.toast.show_message("Enter a prompt in the dock below and click Generate")
 
     def paste_from_clipboard(self):
         cb = QApplication.clipboard()
@@ -2369,18 +3736,17 @@ class ImikeepWindow(QMainWindow):
     def load_image_path(self, path: str):
         self.current_image = path
         self.edited_image = None
+        self.subject_source_image = path
+        self.cutout_rgba_path = None
         self.history = [path]
         self.history_idx = 0
         self.viewport.reset_view()
-        for k, (sld, lbl, name) in self.tone_sliders.items():
-            sld.blockSignals(True)
-            sld.setValue(0)
-            lbl.setText(f"{name}: 0%")
-            sld.blockSignals(False)
-        self.viewport.set_live_preview_pixmap(None)
+        self.viewport.clear_scribble_mask()
+        self.viewport.cancel_crop_mode()
+        self._reset_tone_sliders(silent=True)
         self._update_history_buttons()
-        self.run_btn.setText("✨ Apply Local AI Edit")
         self.viewport.set_images(self.current_image, None)
+        self._refresh_filter_previews()
         self._update_resolution_footer(path)
         self.status_label.setText(f"Loaded: {os.path.basename(path)}")
 
@@ -2389,24 +3755,25 @@ class ImikeepWindow(QMainWindow):
             self.footer_res_lbl.setText("Canvas: Empty")
             return
         with Image.open(path) as im:
-            self.footer_res_lbl.setText(f"Resolution: {im.width} × {im.height} px ({im.mode})")
+            self.footer_res_lbl.setText(f"Resolution: {im.width} x {im.height} px ({im.mode})")
 
     def clear_canvas(self):
         self.current_image = None
         self.edited_image = None
+        self.subject_source_image = None
+        self.cutout_rgba_path = None
         self.history.clear()
         self.history_idx = -1
-        for k, (sld, lbl, name) in self.tone_sliders.items():
-            sld.blockSignals(True)
-            sld.setValue(0)
-            lbl.setText(f"{name}: 0%")
-            sld.blockSignals(False)
-        self.viewport.set_live_preview_pixmap(None)
+        self.brush_off_btn.setChecked(True)
+        self.viewport.set_brush_mode("off")
+        self.viewport.clear_scribble_mask()
+        self.viewport.cancel_crop_mode()
+        self._reset_tone_sliders(silent=True)
         self._update_history_buttons()
         self.viewport.hud_split.setChecked(False)
         self.viewport.set_split_mode(False)
-        self.run_btn.setText("✨ Generate New AI Image")
         self.viewport.set_images(None, None)
+        self._refresh_filter_previews()
         self._update_resolution_footer(None)
         self.status_label.setText("Canvas cleared. Ready for Text-to-Image or a new photo.")
 
@@ -2426,7 +3793,10 @@ class ImikeepWindow(QMainWindow):
             self.history_idx -= 1
             step_path = self.history[self.history_idx]
             self.edited_image = step_path if self.history_idx > 0 else None
+            self.subject_source_image = step_path
+            self.cutout_rgba_path = None
             self.viewport.set_images(self.current_image, self.edited_image)
+            self._refresh_filter_previews()
             self._update_resolution_footer(step_path)
             self._update_history_buttons()
             self.toast.show_message(f"Undo ({self.history_idx + 1}/{len(self.history)})")
@@ -2436,7 +3806,10 @@ class ImikeepWindow(QMainWindow):
             self.history_idx += 1
             step_path = self.history[self.history_idx]
             self.edited_image = step_path
+            self.subject_source_image = step_path
+            self.cutout_rgba_path = None
             self.viewport.set_images(self.current_image, self.edited_image)
+            self._refresh_filter_previews()
             self._update_resolution_footer(step_path)
             self._update_history_buttons()
             self.toast.show_message(f"Redo ({self.history_idx + 1}/{len(self.history)})")
@@ -2450,39 +3823,61 @@ class ImikeepWindow(QMainWindow):
 
     # --- EXECUTION ---
     def run_quick_tool(self, tool_name: str, extra_param: str | None = None):
-        active_source = self.edited_image or self.current_image
+        if tool_name in ("remove_bg", "replace_bg"):
+            active_source = self.subject_source_image or self.edited_image or self.current_image
+        else:
+            active_source = self.edited_image or self.current_image
+
         if not active_source:
-            self.toast.show_message("Open a photo or load the Sample Portrait first")
+            self.toast.show_message("Open a photo first")
             return
-        self._start_worker(source_path=active_source, quick_tool=tool_name, extra_param=extra_param)
+        scribble = self.viewport.get_scribble_mask() if tool_name in ("remove_bg", "replace_bg", "bokeh") else None
+        self._start_worker(
+            source_path=active_source,
+            quick_tool=tool_name,
+            extra_param=extra_param,
+            scribble_mask=scribble,
+            cutout_rgba_path=self.cutout_rgba_path if tool_name == "replace_bg" else None,
+        )
 
     def run_edit(self):
         active_source = self.edited_image or self.current_image
-        prompt_txt = self.prompt_input.toPlainText().strip()
+        prompt_txt = self.viewport.prompt_input.toPlainText().strip()
         if not active_source and not prompt_txt:
-            self.toast.show_message("Enter a prompt to generate, or open a photo to edit")
+            self.toast.show_message("Enter a prompt in the dock below, or open a photo")
             return
         self._record_recent_prompt(prompt_txt)
         self._start_worker(source_path=active_source, quick_tool=None)
 
-    def _start_worker(self, source_path: str | None, quick_tool: str | None, extra_param: str | None = None):
+    def _start_worker(
+        self,
+        source_path: str | None,
+        quick_tool: str | None,
+        extra_param: str | None = None,
+        scribble_mask: np.ndarray | None = None,
+        cutout_rgba_path: str | None = None,
+        crop_box: tuple[int, int, int, int] | None = None,
+        fill_transparent: bool = False,
+    ):
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
         target_size = ASPECT_RATIOS[self.ar_combo.currentText()]
-        self.run_btn.setEnabled(False)
+        self.viewport.dock_run_btn.setEnabled(False)
         self.dl_model_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.viewport.set_processing(True)
 
         self.worker = EditWorker(
             source_path,
-            self.prompt_input.toPlainText().strip(),
+            self.viewport.prompt_input.toPlainText().strip(),
             m,
-            self.face_lock_cb.isChecked(),
             self.strength_slider.value() / 100.0,
             target_size=target_size,
-            seed=self.seed_spin.value(),
             quick_tool=quick_tool,
-            extra_param=extra_param
+            extra_param=extra_param,
+            scribble_mask=scribble_mask,
+            cutout_rgba_path=cutout_rgba_path,
+            crop_box=crop_box,
+            fill_transparent=fill_transparent,
         )
         self.worker.progress.connect(self.on_progress)
         self.worker.finished.connect(self.on_finished)
@@ -2492,8 +3887,8 @@ class ImikeepWindow(QMainWindow):
         self.progress_bar.setValue(val)
         self.status_label.setText(msg)
 
-    def on_finished(self, out_path: str):
-        self.run_btn.setEnabled(True)
+    def on_finished(self, out_path: str, updated_cutout_path: str):
+        self.viewport.dock_run_btn.setEnabled(True)
         self.dl_model_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
         self.viewport.set_processing(False)
@@ -2503,21 +3898,28 @@ class ImikeepWindow(QMainWindow):
         if not self.current_image:
             self.current_image = out_path
             self.edited_image = None
+            self.subject_source_image = out_path
+            self.cutout_rgba_path = None
             self.history = [out_path]
             self.history_idx = 0
             self._update_history_buttons()
-            self.run_btn.setText("✨ Apply Local AI Edit")
         else:
             self.edited_image = out_path
+            if updated_cutout_path:
+                self.cutout_rgba_path = updated_cutout_path
+            else:
+                self.subject_source_image = out_path
+                self.cutout_rgba_path = None
             self._push_history(out_path)
 
         self.viewport.set_images(self.current_image, self.edited_image)
+        self._refresh_filter_previews()
         self._update_resolution_footer(out_path)
-        self.toast.show_message("Completed locally ✓")
+        self.toast.show_message("Completed locally")
 
     def save_photo(self):
         target = self.edited_image or self.current_image
-        if not target:
+        if not target or not Path(target).exists():
             self.toast.show_message("Nothing to export yet")
             return
         save_path, _ = QFileDialog.getSaveFileName(
@@ -2527,20 +3929,25 @@ class ImikeepWindow(QMainWindow):
         if not save_path:
             return
 
-        img = Image.open(target)
-        ext = Path(save_path).suffix.lower()
-        if ext in (".jpg", ".jpeg"):
-            img = img.convert("RGB")
-            img.save(save_path, quality=95, optimize=True)
-        elif ext == ".webp":
-            img.save(save_path, quality=92)
-        else:
-            img.save(save_path, "PNG")
+        with Image.open(target) as im:
+            ext = Path(save_path).suffix.lower()
+            if ext in (".jpg", ".jpeg"):
+                im.convert("RGB").save(save_path, quality=95, optimize=True)
+            elif ext == ".webp":
+                im.save(save_path, quality=92)
+            else:
+                im.save(save_path, "PNG")
 
         self.status_label.setText(f"Exported locally to {save_path}")
-        self.toast.show_message(f"Saved {os.path.basename(save_path)} ✓")
+        self.toast.show_message(f"Saved {os.path.basename(save_path)}")
 
     def closeEvent(self, event):
+        if self.dl_worker and self.dl_worker.isRunning():
+            self.dl_worker.cancel()
+            self.dl_worker.wait(1500)
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(1500)
         if self.delete_cache_cb.isChecked() and MODELS_DIR.exists():
             shutil.rmtree(MODELS_DIR, ignore_errors=True)
         if SESSION_DIR.exists():
@@ -2550,6 +3957,7 @@ class ImikeepWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setFont(QFont("Segoe UI", 10))
     win = ImikeepWindow()
     win.show()
     sys.exit(app.exec())
