@@ -4,6 +4,7 @@ import gc
 import re
 import json
 import time
+import struct
 import socket
 import shutil
 import logging
@@ -43,6 +44,7 @@ SESSION_DIR = BASE_DIR / ".imikeep_session"
 CONFIG_FILE = BASE_DIR / "imikeep_config.json"
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+LLM_ONLY_ARCHITECTURES = {"qwen3", "qwen2", "qwen", "llama", "gemma", "gemma2", "mistral", "phi3", "phi2"}
 
 
 def load_config() -> dict:
@@ -94,7 +96,25 @@ MODELS_CATALOG = [
                 "role": "diffusion",
                 "repo": "second-state/stable-diffusion-v1-5-GGUF",
                 "filename": "stable-diffusion-v1-5-pruned-emaonly-Q4_K_M.gguf",
-                "match_tokens": ["q4_k_m", ".gguf"],
+                "match_tokens": ["stable-diffusion-v1-5", ".gguf"],
+            },
+        ]
+    },
+    {
+        "id": "dreamshaper-8-q4",
+        "min_ram": 8,
+        "simple_name": "Artistic Lite AI (8 GB+ RAM - ~1.1 GB)",
+        "name": "DreamShaper 8 Photoreal Q4_K_M (8 GB+ RAM - ~1.1 GB)",
+        "repo": "second-state/DreamShaper-8-GGUF",
+        "size": "~1.1 GB",
+        "license": "CreativeML Open RAIL-M",
+        "desc": "Stylized and photorealistic single-file SD 1.5 fine-tune with rich lighting and detail.",
+        "files": [
+            {
+                "role": "diffusion",
+                "repo": "second-state/DreamShaper-8-GGUF",
+                "filename": "dreamshaper_8-Q4_K_M.gguf",
+                "match_tokens": ["dreamshaper", ".gguf"],
             },
         ]
     },
@@ -112,7 +132,55 @@ MODELS_CATALOG = [
                 "role": "diffusion",
                 "repo": "gpustack/SDXL-Lightning-GGUF",
                 "filename": "sdxl_lightning_4step-Q4_K_M.gguf",
-                "match_tokens": ["4step", "q4", ".gguf"],
+                "match_tokens": ["sdxl_lightning", "4step", ".gguf"],
+            },
+        ]
+    },
+    {
+        "id": "sd35-medium-q4",
+        "min_ram": 16,
+        "simple_name": "Crisp Detail AI (16 GB+ RAM - ~3.8 GB)",
+        "name": "SD 3.5 Medium Q4_K_M (16 GB+ RAM - ~3.8 GB)",
+        "repo": "city96/stable-diffusion-3.5-medium-gguf",
+        "size": "~3.8 GB",
+        "license": "Stability Community",
+        "desc": "Modern MMDiT architecture with strong typography, composition, and natural color balance.",
+        "files": [
+            {
+                "role": "diffusion",
+                "repo": "city96/stable-diffusion-3.5-medium-gguf",
+                "filename": "sd3.5_medium-Q4_K_M.gguf",
+                "match_tokens": ["sd3.5", "medium", ".gguf"],
+            },
+        ]
+    },
+    {
+        "id": "z-image-turbo-q4",
+        "min_ram": 16,
+        "simple_name": "Photoreal Fast AI (16 GB+ RAM - ~3.2-5.4 GB)",
+        "name": "Z-Image Turbo GGUF (16 GB+ RAM - ~3.2-5.4 GB)",
+        "repo": "leejet/Z-Image-Turbo-GGUF",
+        "size": "~5.4 GB",
+        "license": "Apache 2.0",
+        "desc": "High-speed photorealistic diffusion model with natural lighting and skin textures.",
+        "files": [
+            {
+                "role": "diffusion",
+                "repo": "leejet/Z-Image-Turbo-GGUF",
+                "filename": "z_image_turbo-Q4_K_M.gguf",
+                "match_tokens": ["z_image", ".gguf"],
+            },
+            {
+                "role": "vae",
+                "repo": "Comfy-Org/flux2-dev",
+                "filename": "split_files/vae/flux2-vae.safetensors",
+                "match_tokens": ["vae", ".safetensors"],
+            },
+            {
+                "role": "llm",
+                "repo": "unsloth/Qwen3-4B-GGUF",
+                "filename": "Qwen3-4B-Q4_K_M.gguf",
+                "match_tokens": ["qwen3", ".gguf"],
             },
         ]
     },
@@ -130,7 +198,7 @@ MODELS_CATALOG = [
                 "role": "diffusion",
                 "repo": "leejet/FLUX.2-klein-4B-GGUF",
                 "filename": "flux-2-klein-4b-Q4_0.gguf",
-                "match_tokens": ["q4_0", ".gguf"],
+                "match_tokens": ["flux-2-klein", "q4", ".gguf"],
             },
             {
                 "role": "vae",
@@ -142,37 +210,7 @@ MODELS_CATALOG = [
                 "role": "llm",
                 "repo": "unsloth/Qwen3-4B-GGUF",
                 "filename": "Qwen3-4B-Q4_K_M.gguf",
-                "match_tokens": ["q4_k_m", ".gguf"],
-            },
-        ]
-    },
-    {
-        "id": "z-image-turbo-q4",
-        "min_ram": 16,
-        "simple_name": "Photoreal Fast AI (16 GB+ RAM - ~5.4 GB)",
-        "name": "Z-Image Turbo Q4_K_M (16 GB+ RAM - ~5.4 GB)",
-        "repo": "leejet/Z-Image-Turbo-GGUF",
-        "size": "~5.4 GB",
-        "license": "Apache 2.0",
-        "desc": "High-speed photorealistic diffusion model with natural lighting and skin textures.",
-        "files": [
-            {
-                "role": "diffusion",
-                "repo": "leejet/Z-Image-Turbo-GGUF",
-                "filename": "z_image_turbo-Q4_K_M.gguf",
-                "match_tokens": ["q4_k_m", ".gguf"],
-            },
-            {
-                "role": "vae",
-                "repo": "Comfy-Org/flux2-dev",
-                "filename": "split_files/vae/flux2-vae.safetensors",
-                "match_tokens": ["vae", ".safetensors"],
-            },
-            {
-                "role": "llm",
-                "repo": "unsloth/Qwen3-4B-GGUF",
-                "filename": "Qwen3-4B-Q4_K_M.gguf",
-                "match_tokens": ["q4_k_m", ".gguf"],
+                "match_tokens": ["qwen3", ".gguf"],
             },
         ]
     },
@@ -190,19 +228,19 @@ MODELS_CATALOG = [
                 "role": "diffusion",
                 "repo": "unsloth/Qwen-Image-Edit-2509-GGUF",
                 "filename": "Qwen-Image-Edit-2509-Q4_K_M.gguf",
-                "match_tokens": ["q4_k_m", ".gguf"],
+                "match_tokens": ["qwen-image-edit", ".gguf"],
             },
             {
                 "role": "vae",
                 "repo": "Comfy-Org/Qwen-Image_ComfyUI",
                 "filename": "split_files/vae/qwen_image_vae.safetensors",
-                "match_tokens": ["vae", ".safetensors"],
+                "match_tokens": ["qwen_image_vae", ".safetensors"],
             },
             {
                 "role": "llm",
                 "repo": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
                 "filename": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-                "match_tokens": ["q4_k_m", ".gguf"],
+                "match_tokens": ["qwen2.5-vl", ".gguf"],
             },
         ]
     },
@@ -220,7 +258,7 @@ MODELS_CATALOG = [
                 "role": "diffusion",
                 "repo": "leejet/FLUX.2-klein-4B-GGUF",
                 "filename": "flux-2-klein-4b-Q8_0.gguf",
-                "match_tokens": ["q8_0", ".gguf"],
+                "match_tokens": ["flux-2-klein", "q8", ".gguf"],
             },
             {
                 "role": "vae",
@@ -232,7 +270,7 @@ MODELS_CATALOG = [
                 "role": "llm",
                 "repo": "unsloth/Qwen3-4B-GGUF",
                 "filename": "Qwen3-4B-Q4_K_M.gguf",
-                "match_tokens": ["q4_k_m", ".gguf"],
+                "match_tokens": ["qwen3", ".gguf"],
             },
         ]
     }
@@ -258,11 +296,11 @@ PROMPT_IDEAS_POOL = [
 ]
 
 ASPECT_RATIOS = {
-    "Original (Match Photo)": None,
-    "Square 1:1 (512x512)": (512, 512),
-    "Portrait 4:5 (512x640)": (512, 640),
-    "Story 9:16 (448x768)": (448, 768),
-    "Widescreen 16:9 (768x448)": (768, 448),
+    "Original": None,
+    "1:1 (512x512)": (512, 512),
+    "4:5 (512x640)": (512, 640),
+    "9:16 (448x768)": (448, 768),
+    "16:9 (768x448)": (768, 448),
 }
 
 BACKDROP_PRESETS = [
@@ -288,6 +326,52 @@ FILTER_PRESETS = [
     "Nordic Matte",
     "Cyber Tokyo",
 ]
+
+
+def read_gguf_architecture(file_path: Path) -> str | None:
+    """Reads general.architecture directly from a GGUF header so text LLMs are never mistaken for diffusion models."""
+    try:
+        if file_path.suffix.lower() != ".gguf" or not file_path.is_file():
+            return None
+        with open(file_path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            version, _n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+            if version not in (2, 3):
+                return None
+
+            def read_str() -> str:
+                slen = struct.unpack("<Q", f.read(8))[0]
+                if slen > 65536:
+                    raise ValueError("Invalid GGUF string length")
+                return f.read(slen).decode("utf-8", errors="replace")
+
+            scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+            def skip_val(vtype: int):
+                if vtype in scalar_sizes:
+                    f.seek(scalar_sizes[vtype], 1)
+                elif vtype == 8:
+                    read_str()
+                elif vtype == 9:
+                    elem_type, count = struct.unpack("<IQ", f.read(12))
+                    if elem_type in scalar_sizes:
+                        f.seek(scalar_sizes[elem_type] * count, 1)
+                    else:
+                        for _ in range(min(count, 2048)):
+                            skip_val(elem_type)
+                else:
+                    raise ValueError("Unknown GGUF type")
+
+            for _ in range(min(n_kv, 48)):
+                key = read_str()
+                vtype = struct.unpack("<I", f.read(4))[0]
+                if key == "general.architecture" and vtype == 8:
+                    return read_str().strip().lower()
+                skip_val(vtype)
+    except Exception:
+        pass
+    return None
 
 
 def sanitize_prompt(text: str) -> str:
@@ -366,7 +450,6 @@ def pil_rgba_to_qpixmap(rgba_img: Image.Image) -> QPixmap:
 
 # --- CLEAN VECTOR ICONS (ZERO EMOJIS) ---
 def create_imikeep_icon(size: int = 64) -> QIcon:
-    """Creative AI image & visual design studio emblem (art frame + mountain horizon + generative sparkle)."""
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
@@ -381,14 +464,12 @@ def create_imikeep_icon(size: int = 64) -> QIcon:
     p.setPen(Qt.NoPen)
     p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), w * 0.24, h * 0.24)
 
-    # Inner studio artboard frame
     pad = w * 0.17
     frame_rect = QRectF(pad, pad, w - 2 * pad, h - 2 * pad)
     p.setBrush(QBrush(QColor(15, 23, 42, 175)))
     p.setPen(QPen(QColor(255, 255, 255, 210), max(1.5, w * 0.032)))
     p.drawRoundedRect(frame_rect, w * 0.11, h * 0.11)
 
-    # Stylized landscape / composition ridges inside frame
     ridge = QPainterPath()
     ridge.moveTo(frame_rect.left() + w * 0.04, frame_rect.bottom() - h * 0.04)
     ridge.lineTo(frame_rect.left() + w * 0.23, frame_rect.center().y() + h * 0.02)
@@ -404,7 +485,6 @@ def create_imikeep_icon(size: int = 64) -> QIcon:
     p.setPen(Qt.NoPen)
     p.drawPath(ridge)
 
-    # Generative 4-point AI star in upper-left of frame
     sx = frame_rect.left() + w * 0.20
     sy = frame_rect.top() + h * 0.20
     sr = w * 0.095
@@ -534,14 +614,25 @@ def detect_hardware():
     return ram_gb, gpu_name
 
 
+def _is_valid_role_candidate(path: Path, role: str) -> bool:
+    if not path.is_file() or path.stat().st_size <= 1024:
+        return False
+    arch = read_gguf_architecture(path)
+    if role == "diffusion" and arch in LLM_ONLY_ARCHITECTURES:
+        return False
+    if role == "llm" and arch is not None and arch not in LLM_ONLY_ARCHITECTURES:
+        return False
+    return True
+
+
 def _find_matching_local_file(role: str, expected_filename: str, match_tokens: list[str]) -> Path | None:
     exact = MODELS_DIR / expected_filename
-    if exact.exists() and exact.is_file() and exact.stat().st_size > 1024:
+    if _is_valid_role_candidate(exact, role):
         return exact
     if not MODELS_DIR.exists():
         return None
     for p in MODELS_DIR.rglob("*"):
-        if not p.is_file() or p.stat().st_size <= 1024:
+        if not _is_valid_role_candidate(p, role):
             continue
         low = p.name.lower()
         if match_tokens and all(tok.lower() in low for tok in match_tokens):
@@ -557,10 +648,24 @@ def get_model_paths(model_info: dict) -> dict:
     return paths
 
 
+def get_model_install_status(model_info: dict) -> tuple[bool, list[str]]:
+    """Returns (is_complete, list_of_missing_component_names)."""
+    files = model_info.get("files", [])
+    if not files:
+        return True, []
+    paths = get_model_paths(model_info)
+    missing = []
+    for f in files:
+        role = f["role"]
+        p = paths[role]
+        if not _is_valid_role_candidate(p, role):
+            missing.append(Path(f["filename"]).name)
+    return (len(missing) == 0), missing
+
+
 def is_model_installed(model_info: dict) -> bool:
-    if not model_info.get("files"):
-        return True
-    return all(p.exists() and p.is_file() and p.stat().st_size > 1024 for p in get_model_paths(model_info).values())
+    ok, _ = get_model_install_status(model_info)
+    return ok
 
 
 def _refine_alpha_edges(img_bgr: np.ndarray, alpha_u8: np.ndarray) -> np.ndarray:
@@ -576,11 +681,6 @@ def _refine_alpha_edges(img_bgr: np.ndarray, alpha_u8: np.ndarray) -> np.ndarray
 
 
 def _grow_connected_brush_regions(small_bgr: np.ndarray, small_scribble: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Object-aware region expansion from user brush strokes:
-    When a user touches part of an object with Keep (255) or Remove (0),
-    flood-expands in CIELAB perceptual color space to capture the connected object & adjacent similar parts.
-    """
     sh, sw = small_bgr.shape[:2]
     lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB)
     keep_region = (small_scribble > 200).astype(np.uint8)
@@ -590,7 +690,7 @@ def _grow_connected_brush_regions(small_bgr: np.ndarray, small_scribble: np.ndar
         if not np.any(seed_bin):
             return seed_bin
         expanded = seed_bin.copy()
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(seed_bin)
+        num_labels, labels, _stats, _centroids = cv2.connectedComponentsWithStats(seed_bin)
         ff_mask = np.zeros((sh + 2, sw + 2), dtype=np.uint8)
         for lbl_idx in range(1, num_labels):
             ys, xs = np.where(labels == lbl_idx)
@@ -624,11 +724,6 @@ def _grow_connected_brush_regions(small_bgr: np.ndarray, small_scribble: np.ndar
 
 
 def extract_accurate_subject_alpha(image_path: str, user_scribble_mask: np.ndarray | None = None) -> Image.Image:
-    """
-    Object-aware subject & background segmentation:
-    - Without brush strokes: uses MediaPipe SelfieSegmentation (if available) or GrabCut + face/saliency prior.
-    - With brush strokes: detects the brushed object and expands to connected/related object regions.
-    """
     img_bgr = cv2.imread(image_path)
     if img_bgr is None:
         with Image.open(image_path) as im:
@@ -740,11 +835,6 @@ def extract_accurate_subject_alpha(image_path: str, user_scribble_mask: np.ndarr
 
 
 def expand_transparent_canvas(img: Image.Image, crop_box: tuple[int, int, int, int], fill_transparent: bool) -> Image.Image:
-    """
-    Crops or expands an RGBA image to crop_box = (left, top, right, bottom).
-    When fill_transparent=True and the box extends outside the original bounds,
-    performs content-aware Telea outpainting + smooth boundary blending to fill empty regions.
-    """
     left, top, right, bottom = crop_box
     new_w = max(16, right - left)
     new_h = max(16, bottom - top)
@@ -772,8 +862,7 @@ def expand_transparent_canvas(img: Image.Image, crop_box: tuple[int, int, int, i
     blended = (inpainted.astype(np.float32) * (1.0 - blend_w) + soft_inpaint.astype(np.float32) * blend_w).astype(np.uint8)
 
     final_rgb = np.where(valid_mask[..., None] > 0, rgb_np, blended)
-    out = Image.fromarray(final_rgb, mode="RGB").convert("RGBA")
-    return out
+    return Image.fromarray(final_rgb, mode="RGB").convert("RGBA")
 
 
 def apply_color_filter(rgb: Image.Image, filter_name: str) -> Image.Image:
@@ -1025,8 +1114,8 @@ class WrappingPromptEdit(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWordWrapMode(self.wordWrapMode().WrapAtWordBoundaryOrAnywhere)
-        self.setPlaceholderText("Describe an edit (e.g. 'golden sunset rim light') or enter a prompt to generate...")
-        self.setFixedHeight(62)
+        self.setPlaceholderText("Enter a prompt to edit photo or generate locally...")
+        self.setFixedHeight(58)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
@@ -1126,7 +1215,7 @@ class ToastNotification(QFrame):
 
 
 class DownloadWorker(QThread):
-    progress = Signal(int, str)
+    progress = Signal(int, str, str)  # (pct, phase_tag, detail_msg)
     finished = Signal(bool, str)
 
     def __init__(self, model_info: dict):
@@ -1163,12 +1252,12 @@ class DownloadWorker(QThread):
     def run(self):
         files = list(self.model_info.get("files", []))
         if not files:
-            self.progress.emit(100, "Built-in engine is ready offline (0 MB download).")
+            self.progress.emit(100, "Ready", "Built-in engine is ready offline (0 MB download).")
             self.finished.emit(True, "builtin")
             return
 
         if is_model_installed(self.model_info):
-            self.progress.emit(100, f"Verified locally: {self.model_info['id']} is ready offline.")
+            self.progress.emit(100, "Verified", f"Verified locally: {self.model_info['id']} is ready offline.")
             self.finished.emit(True, str(MODELS_DIR))
             return
 
@@ -1177,7 +1266,7 @@ class DownloadWorker(QThread):
                 "No internet connection detected. Connect once to download this model; "
                 "afterward you can work 100% offline."
             )
-            self.progress.emit(0, msg)
+            self.progress.emit(0, "Offline", msg)
             self.finished.emit(False, "offline")
             return
 
@@ -1186,12 +1275,23 @@ class DownloadWorker(QThread):
         worker_ref = self
         api = HfApi()
         repo_files_cache: dict[str, list[str]] = {}
+        existing_paths = get_model_paths(self.model_info)
 
         for idx, item in enumerate(files):
             if self._cancelled:
-                self.progress.emit(0, "Download cancelled by user.")
+                self.progress.emit(0, "Cancelled", "Download cancelled by user.")
                 self.finished.emit(False, "cancelled")
                 return
+
+            role = item["role"]
+            existing_p = existing_paths.get(role)
+            if existing_p and _is_valid_role_candidate(existing_p, role):
+                self.progress.emit(
+                    int(((idx + 1) / total_files) * 100),
+                    "Cached",
+                    f"[{idx + 1}/{total_files}] {existing_p.name}: Already cached locally"
+                )
+                continue
 
             resolved_filename = self._resolve_repo_filename(
                 api,
@@ -1201,14 +1301,8 @@ class DownloadWorker(QThread):
                 repo_files_cache,
             )
             short_name = Path(resolved_filename).name
-            local_target = MODELS_DIR / resolved_filename
             step_prefix = f"[{idx + 1}/{total_files}] {short_name}"
-
-            if local_target.exists() and local_target.stat().st_size > 1024:
-                self.progress.emit(int(((idx + 1) / total_files) * 100), f"{step_prefix}: Cached locally")
-                continue
-
-            self.progress.emit(int((idx / total_files) * 100), f"Connecting: {step_prefix}...")
+            self.progress.emit(int((idx / total_files) * 100), "Downloading", f"Connecting: {step_prefix}...")
 
             class QtTqdm(base_tqdm):
                 def __init__(self, *args, **kwargs):
@@ -1231,6 +1325,7 @@ class DownloadWorker(QThread):
                         speed_mb = done_mb / elapsed
                         worker_ref.progress.emit(
                             overall_pct,
+                            f"Downloading ({idx + 1}/{total_files})",
                             f"{step_prefix}: {int(file_pct * 100)}% ({done_mb:.0f}/{total_mb:.0f} MB | {speed_mb:.1f} MB/s)"
                         )
 
@@ -1243,20 +1338,20 @@ class DownloadWorker(QThread):
                     tqdm_class=QtTqdm
                 )
             except InterruptedError:
-                self.progress.emit(0, "Download cancelled. Partial progress is saved for resume.")
+                self.progress.emit(0, "Cancelled", "Download cancelled. Partial progress is saved for resume.")
                 self.finished.emit(False, "cancelled")
                 return
             except Exception as e:
-                self.progress.emit(0, f"Download failed on {short_name}: {e}")
+                self.progress.emit(0, "Error", f"Download failed on {short_name}: {e}")
                 self.finished.emit(False, str(e))
                 return
 
-        self.progress.emit(100, f"Installed {self.model_info['id']} locally. Offline ready.")
+        self.progress.emit(100, "Complete", f"Installed {self.model_info['id']} locally. Offline ready.")
         self.finished.emit(True, str(MODELS_DIR))
 
 
 class EditWorker(QThread):
-    progress = Signal(int, str)
+    progress = Signal(int, str, str)  # (pct, phase_tag, detail_msg)
     finished = Signal(str, str)  # (output_image_path, updated_cutout_rgba_path)
 
     def __init__(
@@ -1297,10 +1392,6 @@ class EditWorker(QThread):
                 pass
 
     def _prepare_inference_image(self, image_path: str, ts: int, max_side: int = 512) -> tuple[str, int, int]:
-        """
-        Caps input dimensions before diffusion inference (<=512px max side, divisible by 16)
-        so attention and VAE memory stay safely within system RAM limits.
-        """
         with Image.open(image_path) as im:
             rgb = im.convert("RGB")
             w, h = rgb.size
@@ -1316,10 +1407,6 @@ class EditWorker(QThread):
             return temp_input, new_w, new_h
 
     def _run_sd_subprocess(self, cmd: list[str], base_pct: int = 30) -> tuple[bool, str]:
-        """
-        Runs sd-cli.exe / sd.exe with real-time stdout/stderr streaming so the UI
-        displays live step progress and captures any engine errors without hanging.
-        """
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         tail_lines: list[str] = []
         step_re = re.compile(r"(?:step\s+|[\|\s])(\d+)\s*/\s*(\d+)", re.IGNORECASE)
@@ -1353,9 +1440,9 @@ class EditWorker(QThread):
                         cur_s, tot_s = int(m.group(1)), max(1, int(m.group(2)))
                         if 0 < cur_s <= tot_s and tot_s <= 100:
                             pct = min(95, base_pct + int((cur_s / tot_s) * (95 - base_pct)))
-                            self.progress.emit(pct, f"Diffusion step {cur_s}/{tot_s} (running locally)...")
+                            self.progress.emit(pct, f"Denoising {cur_s}/{tot_s}", f"Diffusion step {cur_s}/{tot_s} (running locally)...")
                     elif "loading" in line.lower() or "vae" in line.lower() or "clip" in line.lower():
-                        self.progress.emit(base_pct, line[:95])
+                        self.progress.emit(base_pct, "Loading Weights", line[:95])
 
             rc = self._proc.wait()
             if self._cancelled:
@@ -1425,14 +1512,14 @@ class EditWorker(QThread):
 
     def _build_sd_command(self, sd_exe: Path, paths: dict, out_path: str, w: int, h: int, ref_img_path: str | None = None) -> list[str]:
         mid = self.model_info["id"]
-        is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid)
-        is_fast_distilled = ("lightning" in mid) or is_modern_dit
+        is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid) or ("sd35" in mid)
+        is_fast_distilled = ("lightning" in mid) or ("z-image" in mid) or ("klein" in mid)
 
         if is_modern_dit:
             cmd = [str(sd_exe), "--diffusion-model", str(paths["diffusion"])]
-            if "vae" in paths:
+            if "vae" in paths and Path(paths["vae"]).exists():
                 cmd += ["--vae", str(paths["vae"])]
-            if "llm" in paths:
+            if "llm" in paths and Path(paths["llm"]).exists():
                 cmd += ["--llm", str(paths["llm"])]
         else:
             cmd = [str(sd_exe), "-m", str(paths["diffusion"])]
@@ -1444,7 +1531,7 @@ class EditWorker(QThread):
                 cmd += ["-i", ref_img_path, "--strength", str(round(self.strength, 2))]
 
         cmd += [
-            "-p", self.prompt or "studio portrait lighting, natural colors, high detail",
+            "-p", self.prompt,
             "--cfg-scale", "1.0" if is_modern_dit else "5.0",
             "--sampling-method", "euler",
             "--steps", "4" if is_fast_distilled else "16",
@@ -1469,7 +1556,7 @@ class EditWorker(QThread):
                 orig = im.convert("RGBA")
 
             if self.quick_tool == "bokeh":
-                self.progress.emit(35, "Segmenting subject and applying optical bokeh...")
+                self.progress.emit(35, "Segmenting", "Segmenting subject and applying optical bokeh...")
                 subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
                 blur_radius = max(6, min(16, int(orig.width * 0.012)))
                 blurred_bg = orig.filter(ImageFilter.GaussianBlur(radius=blur_radius))
@@ -1477,7 +1564,7 @@ class EditWorker(QThread):
                 updated_cutout_path = ""
                 msg = "Applied DSLR Portrait Bokeh."
             elif self.quick_tool == "remove_bg":
-                self.progress.emit(40, "Running object-aware edge-guided subject cutout...")
+                self.progress.emit(40, "Cutout", "Running object-aware edge-guided subject cutout...")
                 subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
                 final_img = orig.copy()
                 final_img.putalpha(subject_alpha)
@@ -1486,7 +1573,7 @@ class EditWorker(QThread):
                 updated_cutout_path = cutout_file
                 msg = "Background removed. Paint with Smart Brush anytime to refine connected objects."
             elif self.quick_tool == "replace_bg":
-                self.progress.emit(45, "Compositing preserved foreground onto backdrop...")
+                self.progress.emit(45, "Compositing", "Compositing preserved foreground onto backdrop...")
                 if self.scribble_mask is None and self.cutout_rgba_path and Path(self.cutout_rgba_path).exists():
                     with Image.open(self.cutout_rgba_path) as c_im:
                         fg = c_im.convert("RGBA")
@@ -1508,7 +1595,7 @@ class EditWorker(QThread):
                 final_img = Image.alpha_composite(bg, fg)
                 msg = "Applied clean studio backdrop."
             elif self.quick_tool == "enhance":
-                self.progress.emit(50, "Balancing local contrast, exposure and sharpness...")
+                self.progress.emit(50, "Enhancing", "Balancing local contrast, exposure and sharpness...")
                 rgb = orig.convert("RGB")
                 rgb = ImageEnhance.Contrast(rgb).enhance(1.16)
                 rgb = ImageEnhance.Color(rgb).enhance(1.14)
@@ -1517,7 +1604,7 @@ class EditWorker(QThread):
                 updated_cutout_path = ""
                 msg = "Applied Auto-Enhance."
             elif self.quick_tool == "upscale":
-                self.progress.emit(50, "Upscaling resolution 2x with crisp detail sharpening...")
+                self.progress.emit(50, "Upscaling 2x", "Upscaling resolution 2x with crisp detail sharpening...")
                 w, h = orig.size
                 up = orig.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
                 up = up.filter(ImageFilter.UnsharpMask(radius=1.4, percent=120, threshold=3))
@@ -1525,7 +1612,7 @@ class EditWorker(QThread):
                 updated_cutout_path = ""
                 msg = f"Upscaled 2x to {w * 2}x{h * 2} px."
             elif self.quick_tool == "skin_smooth":
-                self.progress.emit(50, "Applying natural frequency-preserving skin smoothing...")
+                self.progress.emit(50, "Smoothing Skin", "Applying natural frequency-preserving skin smoothing...")
                 bgr = cv2.cvtColor(np.asarray(orig.convert("RGB")), cv2.COLOR_RGB2BGR)
                 smooth = cv2.bilateralFilter(bgr, d=9, sigmaColor=42, sigmaSpace=9)
                 blended = cv2.addWeighted(bgr, 0.45, smooth, 0.55, 0)
@@ -1534,12 +1621,12 @@ class EditWorker(QThread):
                 updated_cutout_path = ""
                 msg = "Applied Natural Skin Smooth."
             elif self.quick_tool == "relight_warm":
-                self.progress.emit(50, "Adding warm golden studio key light...")
+                self.progress.emit(50, "Relighting", "Adding warm golden studio key light...")
                 final_img = apply_tone_adjustments(orig, exposure=0.14, warmth=0.36, highlights=0.18, vignette=0.22)
                 updated_cutout_path = ""
                 msg = "Applied Golden Key Relight."
             elif self.quick_tool == "film_grain":
-                self.progress.emit(50, "Adding organic 35mm film grain...")
+                self.progress.emit(50, "Film Grain", "Adding organic 35mm film grain...")
                 graded = apply_color_filter(orig.convert("RGB"), "Kodak Portra")
                 arr = np.asarray(graded, dtype=np.float32)
                 rng = np.random.default_rng(42)
@@ -1549,16 +1636,18 @@ class EditWorker(QThread):
                 updated_cutout_path = ""
                 msg = "Applied 35mm Film Grain."
             elif self.quick_tool == "rotate":
+                self.progress.emit(60, "Rotating", "Rotating 90 degrees clockwise...")
                 final_img = orig.rotate(-90, expand=True)
                 updated_cutout_path = ""
                 msg = "Rotated 90 degrees clockwise."
             elif self.quick_tool == "flip":
+                self.progress.emit(60, "Flipping", "Flipping horizontally...")
                 final_img = ImageOps.mirror(orig)
                 updated_cutout_path = ""
                 msg = "Flipped horizontally."
             elif self.quick_tool == "crop":
                 if self.crop_box is not None:
-                    self.progress.emit(45, "Applying crop / expanding canvas...")
+                    self.progress.emit(45, "Cropping", "Applying crop / expanding canvas...")
                     final_img = expand_transparent_canvas(orig, self.crop_box, self.fill_transparent)
                     updated_cutout_path = ""
                     if self.fill_transparent:
@@ -1589,52 +1678,57 @@ class EditWorker(QThread):
             final_img.save(out_path, "PNG")
             del orig, final_img
             gc.collect()
-            self.progress.emit(100, msg)
+            self.progress.emit(100, "Complete", msg)
             self.finished.emit(out_path, updated_cutout_path)
             return
 
         sd_exe = find_valid_sd_binary()
         paths = get_model_paths(self.model_info)
+        installed_ok, missing_files = get_model_install_status(self.model_info)
 
         # --- TEXT-TO-IMAGE MODE ---
         if not self.image_path:
-            self.progress.emit(15, "Preparing local text-to-image generation...")
+            self.progress.emit(15, "Preparing T2I", "Preparing local text-to-image generation...")
             w, h = self.target_size if self.target_size else (512, 512)
-            if sd_exe is not None and is_model_installed(self.model_info) and paths:
+            if sd_exe is not None and installed_ok and paths:
                 cmd = self._build_sd_command(sd_exe, paths, out_path, w, h, ref_img_path=None)
                 ok, detail = self._run_sd_subprocess(cmd, base_pct=20)
                 if self._cancelled:
-                    self.progress.emit(0, "Generation cancelled.")
+                    self.progress.emit(0, "Cancelled", "Generation cancelled.")
                     self.finished.emit("", "")
                     return
                 if ok and Path(out_path).exists():
-                    self.progress.emit(100, f"Generated {w}x{h} image locally.")
+                    self.progress.emit(100, "Complete", f"Generated {w}x{h} image locally.")
                     self.finished.emit(out_path, "")
                     return
                 else:
                     fallback = self._generate_procedural_placeholder((w, h))
                     fallback.save(out_path, "PNG")
-                    self.progress.emit(100, f"Diffusion engine notice ({detail}); generated preview canvas.")
+                    self.progress.emit(100, "Fallback", f"Diffusion engine notice ({detail}); generated preview canvas.")
                     self.finished.emit(out_path, "")
                     return
 
             fallback = self._generate_procedural_placeholder((w, h))
             fallback.save(out_path, "PNG")
-            self.progress.emit(100, "Generated preview canvas (Download an AI model in Settings for full diffusion).")
+            if missing_files:
+                self.progress.emit(100, "Preview Only", f"Missing model files ({', '.join(missing_files)}). Download in Settings.")
+            else:
+                self.progress.emit(100, "Preview Only", "Generated preview canvas (Select & download a diffusion model in Settings).")
             self.finished.emit(out_path, "")
             return
 
         # --- IMAGE-TO-IMAGE / PROMPT EDIT MODE ---
-        self.progress.emit(15, "Step 1/2: Resizing input to safe 512px inference canvas...")
+        self.progress.emit(15, "Preparing Image", "Step 1/2: Resizing input to safe 512px inference canvas...")
         with Image.open(self.image_path) as im:
             orig = im.convert("RGBA")
         out_size = self.target_size if self.target_size else orig.size
 
         status_note = "Done. Processed 100% locally on your device."
+        phase_done = "Complete"
 
-        if sd_exe is not None and is_model_installed(self.model_info) and paths:
+        if sd_exe is not None and installed_ok and paths:
             temp_input_path, infer_w, infer_h = self._prepare_inference_image(self.image_path, ts, max_side=512)
-            self.progress.emit(25, f"Step 2/2: Running {self.model_info['id']} ({infer_w}x{infer_h}) locally...")
+            self.progress.emit(25, "Running Diffusion", f"Step 2/2: Running {self.model_info['id']} ({infer_w}x{infer_h}) locally...")
             cmd = self._build_sd_command(sd_exe, paths, out_path, infer_w, infer_h, ref_img_path=temp_input_path)
             ok, detail = self._run_sd_subprocess(cmd, base_pct=25)
             try:
@@ -1643,7 +1737,7 @@ class EditWorker(QThread):
                 pass
 
             if self._cancelled:
-                self.progress.emit(0, "Edit cancelled.")
+                self.progress.emit(0, "Cancelled", "Edit cancelled.")
                 self.finished.emit("", "")
                 return
 
@@ -1652,12 +1746,14 @@ class EditWorker(QThread):
                     edited = ed_im.convert("RGBA").resize(out_size, Image.Resampling.LANCZOS)
             else:
                 edited = self._instant_local_edit(orig)
-                status_note = f"Diffusion engine notice ({detail}); applied Instant Local Mode."
+                phase_done = "Instant Fallback"
+                status_note = f"Diffusion notice ({detail}); applied Instant Local Mode."
         else:
-            self.progress.emit(55, "Applying Instant Local Mode...")
+            self.progress.emit(55, "Instant Edit", "Applying Instant Local Mode...")
             edited = self._instant_local_edit(orig)
-            if paths and not is_model_installed(self.model_info):
-                status_note = "Applied Instant Local Mode. Download the selected model in Settings for Diffusion."
+            phase_done = "Instant Mode"
+            if missing_files:
+                status_note = f"Applied Instant Local Mode (Missing: {', '.join(missing_files)} in Settings)."
             elif paths and sd_exe is None:
                 status_note = "Applied Instant Local Mode. Place win-x64 sd-cli.exe/sd.exe in bin/ for Diffusion."
 
@@ -1666,7 +1762,7 @@ class EditWorker(QThread):
         edited.save(out_path, "PNG")
         del orig, edited
         gc.collect()
-        self.progress.emit(100, status_note)
+        self.progress.emit(100, phase_done, status_note)
         self.finished.emit(out_path, "")
 
 
@@ -1708,6 +1804,7 @@ class InteractiveViewport(QWidget):
     requestOpen = Signal()
     requestGenerateMode = Signal()
     promptSubmitted = Signal()
+    cropToggledFromDock = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1728,7 +1825,6 @@ class InteractiveViewport(QWidget):
         self._panning = False
         self._pan_start = QPoint(0, 0)
 
-        # Smart Mask Brush state ("off" | "restore" | "erase")
         self.brush_mode = "off"
         self.brush_radius = 28
         self._painting_brush = False
@@ -1737,7 +1833,6 @@ class InteractiveViewport(QWidget):
         self._scribble_mask: np.ndarray | None = None
         self._mask_overlay_pix: QPixmap | None = None
 
-        # Interactive Locked-Aspect Crop & Canvas Expansion state
         self.crop_active = False
         self.crop_aspect: float | None = None
         self.crop_norm_rect = QRectF(0.1, 0.1, 0.8, 0.8)
@@ -1841,7 +1936,7 @@ class InteractiveViewport(QWidget):
         hud_lay.addWidget(self.hud_clear)
         self.hud.hide()
 
-        # 2. BOTTOM FLOATING AI PROMPT BAR
+        # 2. BOTTOM FLOATING AI PROMPT BAR (Prompt + Output Size + Crop + Run)
         self.prompt_dock = DraggableDock(self, "BottomPromptDock")
         pd_lay = QVBoxLayout(self.prompt_dock)
         pd_lay.setContentsMargins(12, 9, 12, 9)
@@ -1854,7 +1949,7 @@ class InteractiveViewport(QWidget):
 
         self.recent_combo = QComboBox()
         self.recent_combo.setObjectName("RecentDockCombo")
-        self.recent_combo.setMinimumWidth(210)
+        self.recent_combo.setMinimumWidth(190)
 
         self.clear_prompt_btn = QPushButton("Clear Prompt")
         self.clear_prompt_btn.setObjectName("ClearPromptBtn")
@@ -1866,20 +1961,44 @@ class InteractiveViewport(QWidget):
         pd_lay.addLayout(top_dock_row)
 
         bot_dock_row = QHBoxLayout()
-        bot_dock_row.setSpacing(8)
+        bot_dock_row.setSpacing(7)
         self.prompt_input = WrappingPromptEdit()
         self.prompt_input.submitRequested.connect(self.promptSubmitted.emit)
         self.clear_prompt_btn.clicked.connect(self.prompt_input.clear)
 
+        right_controls_col = QVBoxLayout()
+        right_controls_col.setSpacing(5)
+
+        size_crop_row = QHBoxLayout()
+        size_crop_row.setSpacing(5)
+        self.dock_ar_combo = QComboBox()
+        self.dock_ar_combo.setObjectName("DockSizeCombo")
+        self.dock_ar_combo.setToolTip("Output Size")
+        for ar_name in ASPECT_RATIOS:
+            self.dock_ar_combo.addItem(ar_name)
+
+        self.dock_crop_btn = QPushButton("Crop")
+        self.dock_crop_btn.setObjectName("DockCropBtn")
+        self.dock_crop_btn.setCheckable(True)
+        self.dock_crop_btn.setCursor(Qt.PointingHandCursor)
+        self.dock_crop_btn.setToolTip("Toggle interactive crop canvas (click again or press Enter to apply)")
+        self.dock_crop_btn.clicked.connect(self.cropToggledFromDock.emit)
+
+        size_crop_row.addWidget(self.dock_ar_combo, stretch=1)
+        size_crop_row.addWidget(self.dock_crop_btn)
+
         self.dock_run_btn = QPushButton("Generate")
         self.dock_run_btn.setObjectName("DockRunBtn")
-        self.dock_run_btn.setMinimumHeight(56)
-        self.dock_run_btn.setMinimumWidth(135)
+        self.dock_run_btn.setMinimumHeight(30)
+        self.dock_run_btn.setMinimumWidth(155)
         self.dock_run_btn.setCursor(Qt.PointingHandCursor)
         self.dock_run_btn.clicked.connect(self.promptSubmitted.emit)
 
+        right_controls_col.addLayout(size_crop_row)
+        right_controls_col.addWidget(self.dock_run_btn)
+
         bot_dock_row.addWidget(self.prompt_input, stretch=1)
-        bot_dock_row.addWidget(self.dock_run_btn)
+        bot_dock_row.addLayout(right_controls_col)
         pd_lay.addLayout(bot_dock_row)
 
         self.apply_theme("dark")
@@ -1937,35 +2056,36 @@ class InteractiveViewport(QWidget):
                     color: #0f172a;
                     border: 1px solid #cbd5e1;
                     border-radius: 10px;
-                    padding: 7px 10px;
+                    padding: 6px 9px;
                     font-size: 12px;
                 }
                 QPlainTextEdit:focus { border: 1.5px solid #4f46e5; }
-                QPushButton#ClearPromptBtn {
+                QPushButton#ClearPromptBtn, QPushButton#DockCropBtn {
                     background-color: #f1f5f9;
                     color: #334155;
                     border: 1px solid #cbd5e1;
-                    border-radius: 9px;
-                    padding: 6px 12px;
+                    border-radius: 8px;
+                    padding: 4px 10px;
                     font-size: 11px;
                     font-weight: 600;
                 }
-                QPushButton#ClearPromptBtn:hover { background-color: #e2e8f0; color: #0f172a; }
+                QPushButton#ClearPromptBtn:hover, QPushButton#DockCropBtn:hover { background-color: #e2e8f0; color: #0f172a; }
+                QPushButton#DockCropBtn:checked { background-color: #4f46e5; color: #ffffff; border: 1px solid #4f46e5; }
                 QPushButton#DockRunBtn {
                     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f46e5, stop:1 #0284c7);
                     color: #ffffff;
                     border: 1px solid #4f46e5;
-                    border-radius: 10px;
-                    padding: 8px 18px;
+                    border-radius: 9px;
+                    padding: 6px 14px;
                     font-size: 12px;
                     font-weight: 700;
                 }
-                QComboBox#RecentDockCombo {
+                QComboBox#RecentDockCombo, QComboBox#DockSizeCombo {
                     background-color: #f1f5f9;
                     color: #1e293b;
                     border: 1px solid #cbd5e1;
                     border-radius: 8px;
-                    padding: 4px 10px;
+                    padding: 4px 8px;
                     font-size: 11px;
                     font-weight: 600;
                 }
@@ -2016,35 +2136,36 @@ class InteractiveViewport(QWidget):
                     color: #f8fafc;
                     border: 1px solid #2d364c;
                     border-radius: 10px;
-                    padding: 7px 10px;
+                    padding: 6px 9px;
                     font-size: 12px;
                 }
                 QPlainTextEdit:focus { border: 1.5px solid #6366f1; }
-                QPushButton#ClearPromptBtn {
+                QPushButton#ClearPromptBtn, QPushButton#DockCropBtn {
                     background-color: #23293a;
                     color: #cbd5e1;
                     border: 1px solid #38425c;
-                    border-radius: 9px;
-                    padding: 6px 12px;
+                    border-radius: 8px;
+                    padding: 4px 10px;
                     font-size: 11px;
                     font-weight: 600;
                 }
-                QPushButton#ClearPromptBtn:hover { background-color: #313a52; color: #ffffff; }
+                QPushButton#ClearPromptBtn:hover, QPushButton#DockCropBtn:hover { background-color: #313a52; color: #ffffff; }
+                QPushButton#DockCropBtn:checked { background-color: #6366f1; color: #ffffff; border: 1px solid #818cf8; }
                 QPushButton#DockRunBtn {
                     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #0ea5e9);
                     color: #ffffff;
                     border: 1px solid #818cf8;
-                    border-radius: 10px;
-                    padding: 8px 18px;
+                    border-radius: 9px;
+                    padding: 6px 14px;
                     font-size: 12px;
                     font-weight: 700;
                 }
-                QComboBox#RecentDockCombo {
+                QComboBox#RecentDockCombo, QComboBox#DockSizeCombo {
                     background-color: #1b202e;
                     color: #cbd5e1;
                     border: 1px solid #2e374d;
                     border-radius: 8px;
-                    padding: 4px 10px;
+                    padding: 4px 8px;
                     font-size: 11px;
                     font-weight: 600;
                 }
@@ -2056,6 +2177,7 @@ class InteractiveViewport(QWidget):
         self.hud_redo.setIcon(create_ui_icon("redo", icon_col))
         self.hud_split.setIcon(create_ui_icon("split", icon_col))
         self.hud_hold.setIcon(create_ui_icon("eye", icon_col))
+        self.dock_crop_btn.setIcon(create_ui_icon("crop", icon_col, 14))
         self.update()
 
     # --- LOCKED-ASPECT CROP & CANVAS EXPANSION METHODS ---
@@ -2066,6 +2188,9 @@ class InteractiveViewport(QWidget):
         self.brush_mode = "off"
         self.crop_active = True
         self.crop_aspect = aspect_ratio
+        self.dock_crop_btn.blockSignals(True)
+        self.dock_crop_btn.setChecked(True)
+        self.dock_crop_btn.blockSignals(False)
         iw, ih = float(active.width()), float(active.height())
 
         if aspect_ratio is None:
@@ -2082,7 +2207,6 @@ class InteractiveViewport(QWidget):
         self.update()
 
     def expand_crop_canvas_bounds(self, pad_ratio: float = 0.12):
-        """Expands the active crop box symmetrically outside the photo bounds while keeping aspect locked."""
         if not self.crop_active:
             self.start_crop_mode(None)
         r = self.crop_norm_rect
@@ -2094,6 +2218,9 @@ class InteractiveViewport(QWidget):
     def cancel_crop_mode(self):
         self.crop_active = False
         self._crop_drag_mode = None
+        self.dock_crop_btn.blockSignals(True)
+        self.dock_crop_btn.setChecked(False)
+        self.dock_crop_btn.blockSignals(False)
         self.setCursor(Qt.ArrowCursor)
         self.update()
 
@@ -2138,7 +2265,7 @@ class InteractiveViewport(QWidget):
         self.brush_mode = mode
         self.brush_radius = radius
         if mode != "off":
-            self.crop_active = False
+            self.cancel_crop_mode()
             self.setCursor(Qt.CrossCursor)
             self._init_scribble_mask_if_needed()
         else:
@@ -2303,7 +2430,7 @@ class InteractiveViewport(QWidget):
             max_y = max(8, self.height() - self.hud.height() - 8)
             self.hud.move(max(8, min(max_x, self.hud.x())), max(8, min(max_y, self.hud.y())))
 
-        dock_w = min(740, max(360, self.width() - 36))
+        dock_w = min(760, max(380, self.width() - 32))
         self.prompt_dock.setFixedWidth(dock_w)
         self.prompt_dock.adjustSize()
         if not self.prompt_dock._user_positioned:
@@ -2317,7 +2444,7 @@ class InteractiveViewport(QWidget):
 
     def _get_drawn_rect(self, pix: QPixmap) -> QRectF:
         top_reserve = 58
-        bot_reserve = 122
+        bot_reserve = 128
         pad_x = 34
         avail_w = max(10, self.width() - pad_x * 2)
         avail_h = max(10, self.height() - top_reserve - bot_reserve)
@@ -2434,7 +2561,7 @@ class InteractiveViewport(QWidget):
                 bw = box_px[2] - box_px[0]
                 bh = box_px[3] - box_px[1]
                 is_exp = box_px[0] < 0 or box_px[1] < 0 or box_px[2] > active.width() or box_px[3] > active.height()
-                tag = f"{bw} x {bh} px" + (" (Canvas Expanded)" if is_exp else " (Locked)")
+                tag = f"{bw} x {bh} px" + (" (Canvas Expanded)" if is_exp else " (Press Crop or Enter to Apply)")
                 p.setPen(QPen(QColor("#ffffff")))
                 p.setFont(QFont("Segoe UI", 9, QFont.Bold))
                 p.drawText(QPointF(cw.left() + 4, max(76.0, cw.top() - 6)), tag)
@@ -2584,10 +2711,10 @@ class ImikeepWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Imikeep - Local AI Photo & Design Studio")
         self.setWindowIcon(create_imikeep_icon(64))
-        self.resize(1400, 880)
+        self.resize(int(_CFG.get("window_width", 1400)), int(_CFG.get("window_height", 880)))
 
-        self.theme_mode = "dark"
-        self.simple_mode = False
+        self.theme_mode = _CFG.get("theme", "dark") if _CFG.get("theme") in ("dark", "white") else "dark"
+        self.simple_mode = bool(_CFG.get("simple_mode", False))
         self.current_image: str | None = None
         self.edited_image: str | None = None
         self.subject_source_image: str | None = None
@@ -2597,10 +2724,13 @@ class ImikeepWindow(QMainWindow):
         self.history_idx: int = -1
         self.dl_worker: DownloadWorker | None = None
         self.worker: EditWorker | None = None
-        self.recent_prompts: list[str] = _CFG.get("recent_prompts", [])
+        self._retired_workers: list[QThread] = []
+        self._is_busy: bool = False
+        self.recent_prompts: list[str] = list(_CFG.get("recent_prompts", []))[:3]
         self.active_filter: str = "Original"
         self.filter_thumbs: dict[str, FilterCardButton] = {}
         self._preset_slots: list = []
+        self._action_buttons: list[QPushButton] = []
 
         self.ram_gb, self.gpu_name = detect_hardware()
         valid_sd = find_valid_sd_binary()
@@ -2677,7 +2807,9 @@ class ImikeepWindow(QMainWindow):
             rail_lay.addWidget(nb)
             self.nav_btns.append(nb)
 
-        self.nav_btns[0].setChecked(True)
+        saved_tab = int(_CFG.get("active_tab", 0))
+        saved_tab = saved_tab if 0 <= saved_tab < len(self.nav_btns) else 0
+        self.nav_btns[saved_tab].setChecked(True)
         self.nav_group.idClicked.connect(self.switch_inspector_page)
         rail_lay.addStretch()
         body_lay.addWidget(self.tool_rail)
@@ -2688,6 +2820,12 @@ class ImikeepWindow(QMainWindow):
         self.viewport.requestOpen.connect(self.open_photo)
         self.viewport.requestGenerateMode.connect(self.focus_generate_mode)
         self.viewport.promptSubmitted.connect(self.run_edit)
+        self.viewport.cropToggledFromDock.connect(self._on_dock_crop_toggled)
+
+        saved_ar = _CFG.get("output_size", "Original")
+        if saved_ar in ASPECT_RATIOS:
+            self.viewport.dock_ar_combo.setCurrentText(saved_ar)
+        self.viewport.dock_ar_combo.currentTextChanged.connect(self._on_output_size_changed)
 
         self.viewport.hud_undo.clicked.connect(self.undo_edit)
         self.viewport.hud_redo.clicked.connect(self.redo_edit)
@@ -2713,6 +2851,7 @@ class ImikeepWindow(QMainWindow):
         self.inspector_stack.addWidget(self._build_tone_adjust_page())
         self.inspector_stack.addWidget(self._build_cutout_crop_page())
         self.inspector_stack.addWidget(self._build_settings_page())
+        self.inspector_stack.setCurrentIndex(saved_tab)
 
         self.stack_opacity = QGraphicsOpacityEffect(self.inspector_stack)
         self.inspector_stack.setGraphicsEffect(self.stack_opacity)
@@ -2722,24 +2861,38 @@ class ImikeepWindow(QMainWindow):
 
         insp_outer.addWidget(self.inspector_stack, stretch=1)
 
-        prog_box = QVBoxLayout()
-        prog_box.setSpacing(6)
+        # LIVE PHASE & LOADER STATUS PANEL (Bottom-Right)
+        prog_box = QFrame()
+        prog_box.setObjectName("PromptCard")
+        pb_lay = QVBoxLayout(prog_box)
+        pb_lay.setContentsMargins(10, 8, 10, 8)
+        pb_lay.setSpacing(6)
+
         prog_top = QHBoxLayout()
-        self.status_label = QLabel("Ready. Open a photo or enter a prompt in the canvas dock.")
-        self.status_label.setWordWrap(True)
+        prog_top.setSpacing(6)
+        self.phase_badge = QLabel("Phase: Idle")
+        self.phase_badge.setStyleSheet(
+            "background-color: #1e293b; color: #38bdf8; border: 1px solid #334155; "
+            "border-radius: 6px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+        )
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
         self.cancel_btn.setVisible(False)
         self.cancel_btn.clicked.connect(self.cancel_active_task)
-        prog_top.addWidget(self.status_label, stretch=1)
+        prog_top.addWidget(self.phase_badge)
+        prog_top.addStretch()
         prog_top.addWidget(self.cancel_btn)
+
+        self.status_label = QLabel("Ready. Open a photo or enter a prompt in the canvas dock.")
+        self.status_label.setWordWrap(True)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        prog_box.addLayout(prog_top)
-        prog_box.addWidget(self.progress_bar)
-        insp_outer.addLayout(prog_box)
+        pb_lay.addLayout(prog_top)
+        pb_lay.addWidget(self.status_label)
+        pb_lay.addWidget(self.progress_bar)
+        insp_outer.addWidget(prog_box)
 
         body_lay.addWidget(self.inspector_card)
         outer_lay.addLayout(body_lay, stretch=1)
@@ -2764,15 +2917,44 @@ class ImikeepWindow(QMainWindow):
         QShortcut(QKeySequence.Redo, self, activated=self.redo_edit)
         QShortcut(QKeySequence.Paste, self, activated=self.paste_from_clipboard)
         QShortcut(QKeySequence.Copy, self, activated=self.copy_to_clipboard)
+        QShortcut(QKeySequence(Qt.Key_Return), self, activated=self._on_global_enter)
+        QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._on_global_enter)
 
         self.ram_timer = QTimer(self)
         self.ram_timer.setInterval(3000)
         self.ram_timer.timeout.connect(self._update_ram_footer)
         self.ram_timer.start()
 
+        self._restore_persisted_preferences()
         self.apply_theme()
         self.update_model_info()
         self._refresh_filter_previews()
+
+    def _restore_persisted_preferences(self):
+        self.theme_dark_btn.setChecked(self.theme_mode == "dark")
+        self.theme_white_btn.setChecked(self.theme_mode == "white")
+        self.mode_toggle_btn.setText("Simple Mode" if self.simple_mode else "Pro Mode")
+        if self.simple_mode:
+            rec_idx = recommend_model_index(self.ram_gb)
+            for i, m in enumerate(MODELS_CATALOG):
+                prefix = "[Recommended] " if i == rec_idx else ""
+                self.model_combo.setItemText(i, f"{prefix}{m['simple_name']}")
+
+        saved_model_id = _CFG.get("selected_model_id")
+        if saved_model_id:
+            for i, m in enumerate(MODELS_CATALOG):
+                if m["id"] == saved_model_id:
+                    self.model_combo.blockSignals(True)
+                    self.model_combo.setCurrentIndex(i)
+                    self.model_combo.blockSignals(False)
+                    break
+
+        saved_strength = int(_CFG.get("edit_strength", 55))
+        saved_strength = max(15, min(90, saved_strength))
+        self.strength_slider.setValue(saved_strength)
+        self._on_strength_changed(saved_strength)
+
+        self.delete_cache_cb.setChecked(bool(_CFG.get("delete_cache_on_exit", False)))
 
     # --- INSPECTOR PAGE 0: AI STUDIO ---
     def _build_ai_studio_page(self) -> QWidget:
@@ -2782,7 +2964,7 @@ class ImikeepWindow(QMainWindow):
         lay.setSpacing(10)
 
         hdr_row = QHBoxLayout()
-        self.p0_title = QLabel("AI Studio Controls")
+        self.p0_title = QLabel("Suggestions")
         self.p0_title.setFont(QFont("Segoe UI", 13, QFont.Bold))
         self.shuffle_presets_btn = QPushButton("Shuffle Ideas")
         self.shuffle_presets_btn.setCursor(Qt.PointingHandCursor)
@@ -2805,15 +2987,6 @@ class ImikeepWindow(QMainWindow):
             self.preset_btns.append(pbtn)
         self._populate_random_presets()
         lay.addLayout(self.preset_grid)
-
-        ar_row = QHBoxLayout()
-        self.ar_lbl = QLabel("Output Size:")
-        self.ar_combo = QComboBox()
-        for ar_name in ASPECT_RATIOS:
-            self.ar_combo.addItem(ar_name)
-        ar_row.addWidget(self.ar_lbl)
-        ar_row.addWidget(self.ar_combo, stretch=1)
-        lay.addLayout(ar_row)
 
         self.strength_label = QLabel("Edit Strength: 55%")
         lay.addWidget(self.strength_label)
@@ -2847,6 +3020,7 @@ class ImikeepWindow(QMainWindow):
             qb.setCursor(Qt.PointingHandCursor)
             qb.clicked.connect(lambda _c=False, tool=q_code: self.run_quick_tool(tool))
             q_grid.addWidget(qb, idx // 2, idx % 2)
+            self._action_buttons.append(qb)
         lay.addLayout(q_grid)
 
         lay.addStretch()
@@ -2962,6 +3136,7 @@ class ImikeepWindow(QMainWindow):
         self.commit_tone_btn.setMinimumHeight(38)
         self.commit_tone_btn.setCursor(Qt.PointingHandCursor)
         self.commit_tone_btn.clicked.connect(self._commit_tone_adjustments)
+        self._action_buttons.append(self.commit_tone_btn)
 
         btn_row.addWidget(self.reset_tone_btn, stretch=1)
         btn_row.addWidget(self.commit_tone_btn, stretch=2)
@@ -2994,6 +3169,7 @@ class ImikeepWindow(QMainWindow):
         self.remove_bg_btn.setMinimumHeight(38)
         self.remove_bg_btn.setCursor(Qt.PointingHandCursor)
         self.remove_bg_btn.clicked.connect(lambda: self.run_quick_tool("remove_bg"))
+        self._action_buttons.append(self.remove_bg_btn)
         lay.addWidget(self.remove_bg_btn)
 
         brush_box = QFrame()
@@ -3042,6 +3218,7 @@ class ImikeepWindow(QMainWindow):
         self.apply_brush_cutout_btn = QPushButton("Apply Smart Cutout")
         self.apply_brush_cutout_btn.setCursor(Qt.PointingHandCursor)
         self.apply_brush_cutout_btn.clicked.connect(self._apply_brush_guided_cutout)
+        self._action_buttons.append(self.apply_brush_cutout_btn)
         bb_act_row.addWidget(clear_mask_btn)
         bb_act_row.addWidget(self.apply_brush_cutout_btn, stretch=1)
         bb_lay.addLayout(bb_act_row)
@@ -3061,12 +3238,14 @@ class ImikeepWindow(QMainWindow):
             btn.setCursor(Qt.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, bp=b_param: self.run_quick_tool("replace_bg", bp))
             bg_grid.addWidget(btn, idx // 2, idx % 2)
+            self._action_buttons.append(btn)
         lay.addLayout(bg_grid)
 
         self.bg_img_btn = QPushButton("Choose Custom Backdrop Image...")
         self.bg_img_btn.setMinimumHeight(32)
         self.bg_img_btn.setCursor(Qt.PointingHandCursor)
         self.bg_img_btn.clicked.connect(self._pick_custom_backdrop)
+        self._action_buttons.append(self.bg_img_btn)
         lay.addWidget(self.bg_img_btn)
 
         crop_box = QFrame()
@@ -3110,6 +3289,7 @@ class ImikeepWindow(QMainWindow):
         self.apply_crop_btn = QPushButton("Apply Crop / Canvas")
         self.apply_crop_btn.setCursor(Qt.PointingHandCursor)
         self.apply_crop_btn.clicked.connect(self._commit_crop_canvas)
+        self._action_buttons.append(self.apply_crop_btn)
         crop_act_row.addWidget(self.cancel_crop_btn)
         crop_act_row.addWidget(self.apply_crop_btn, stretch=1)
         cb_lay.addLayout(crop_act_row)
@@ -3121,6 +3301,7 @@ class ImikeepWindow(QMainWindow):
         for b in (rot_btn, flip_btn):
             b.setMinimumHeight(32)
             b.setCursor(Qt.PointingHandCursor)
+            self._action_buttons.append(b)
         rot_btn.clicked.connect(lambda: self.run_quick_tool("rotate"))
         flip_btn.clicked.connect(lambda: self.run_quick_tool("flip"))
         tf_row.addWidget(rot_btn)
@@ -3204,7 +3385,7 @@ class ImikeepWindow(QMainWindow):
             prefix = "[Recommended] " if i == rec_idx else ""
             self.model_combo.addItem(f"{prefix}{m['name']}")
         self.model_combo.setCurrentIndex(rec_idx)
-        self.model_combo.currentIndexChanged.connect(self.update_model_info)
+        self.model_combo.currentIndexChanged.connect(self._on_model_selection_changed)
         lay.addWidget(self.model_combo)
 
         self.model_info = QLabel()
@@ -3225,12 +3406,14 @@ class ImikeepWindow(QMainWindow):
 
         self.delete_cache_cb = QCheckBox("Delete downloaded model cache on exit")
         self.delete_cache_cb.setChecked(False)
+        self.delete_cache_cb.toggled.connect(lambda c: save_config({"delete_cache_on_exit": bool(c)}))
         lay.addWidget(self.delete_cache_cb)
 
         lay.addStretch()
         return page
 
     def switch_inspector_page(self, idx: int):
+        save_config({"active_tab": int(idx)})
         if idx != 2:
             if self.viewport.brush_mode != "off":
                 self.brush_off_btn.setChecked(True)
@@ -3245,6 +3428,7 @@ class ImikeepWindow(QMainWindow):
 
     def toggle_user_mode(self):
         self.simple_mode = not self.simple_mode
+        save_config({"simple_mode": self.simple_mode})
         self.mode_toggle_btn.setText("Simple Mode" if self.simple_mode else "Pro Mode")
         rec_idx = recommend_model_index(self.ram_gb)
         for i, m in enumerate(MODELS_CATALOG):
@@ -3254,14 +3438,32 @@ class ImikeepWindow(QMainWindow):
         self.toast.show_message("Switched to Simple Labels" if self.simple_mode else "Switched to Pro Labels")
 
     def _on_strength_changed(self, v: int):
+        save_config({"edit_strength": int(v)})
         if self.simple_mode:
             desc = "Subtle" if v < 40 else ("Balanced" if v < 70 else "Strong")
             self.strength_label.setText(f"Edit Intensity: {desc} ({v}%)")
         else:
             self.strength_label.setText(f"Edit Strength: {v}%")
 
+    def _on_output_size_changed(self, text: str):
+        save_config({"output_size": text})
+        if self.viewport.crop_active:
+            ratio_map = {
+                "1:1 (512x512)": 1.0,
+                "4:5 (512x640)": 4.0 / 5.0,
+                "9:16 (448x768)": 9.0 / 16.0,
+                "16:9 (768x448)": 16.0 / 9.0,
+            }
+            self.viewport.start_crop_mode(ratio_map.get(text))
+
+    def _on_model_selection_changed(self, _idx: int):
+        m = MODELS_CATALOG[self.model_combo.currentIndex()]
+        save_config({"selected_model_id": m["id"]})
+        self.update_model_info()
+
     def set_theme(self, mode: str):
         self.theme_mode = "white" if mode == "white" else "dark"
+        save_config({"theme": self.theme_mode})
         self.theme_dark_btn.setChecked(self.theme_mode == "dark")
         self.theme_white_btn.setChecked(self.theme_mode == "white")
         self.apply_theme()
@@ -3376,7 +3578,7 @@ class ImikeepWindow(QMainWindow):
         self.apply_brush_cutout_btn.setStyleSheet(primary_btn_css)
         self.apply_crop_btn.setStyleSheet(primary_btn_css)
         self.dl_model_btn.setStyleSheet(primary_btn_css)
-        self.cancel_btn.setStyleSheet("background: #b91c1c; color: #ffffff; font-weight: bold; border-radius: 7px; padding: 6px 10px;")
+        self.cancel_btn.setStyleSheet("background: #b91c1c; color: #ffffff; font-weight: bold; border-radius: 7px; padding: 4px 10px;")
         self.status_label.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
         self.hw_label.setStyleSheet(f"background: {bg_input}; color: {text_primary}; padding: 9px; border-radius: 8px; font-size: 11px;")
         self.model_info.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
@@ -3402,8 +3604,8 @@ class ImikeepWindow(QMainWindow):
         rc = self.viewport.recent_combo
         rc.blockSignals(True)
         rc.clear()
-        rc.addItem("Recent Prompts...")
-        for item in self.recent_prompts:
+        rc.addItem("Recent Prompts (Max 3)...")
+        for item in self.recent_prompts[:3]:
             rc.addItem(item)
         rc.blockSignals(False)
 
@@ -3419,9 +3621,36 @@ class ImikeepWindow(QMainWindow):
         if p in self.recent_prompts:
             self.recent_prompts.remove(p)
         self.recent_prompts.insert(0, p)
-        self.recent_prompts = self.recent_prompts[:15]
+        self.recent_prompts = self.recent_prompts[:3]
         save_config({"recent_prompts": self.recent_prompts})
         self._refresh_recent_combo()
+
+    # --- DOCK CROP & ENTER HANDLERS ---
+    def _on_dock_crop_toggled(self, checked: bool):
+        active = self.edited_image or self.current_image
+        if not active:
+            self.viewport.dock_crop_btn.setChecked(False)
+            self.toast.show_message("Open a photo first to crop")
+            return
+        if checked:
+            ratio_map = {
+                "1:1 (512x512)": 1.0,
+                "4:5 (512x640)": 4.0 / 5.0,
+                "9:16 (448x768)": 9.0 / 16.0,
+                "16:9 (768x448)": 16.0 / 9.0,
+            }
+            chosen_ar = ratio_map.get(self.viewport.dock_ar_combo.currentText())
+            self.brush_off_btn.setChecked(True)
+            self.viewport.set_brush_mode("off")
+            self.viewport.start_crop_mode(chosen_ar)
+            self.toast.show_message("Adjust crop box, then click Crop again or press Enter to apply")
+        else:
+            if self.viewport.crop_active:
+                self._commit_crop_canvas()
+
+    def _on_global_enter(self):
+        if self.viewport.crop_active:
+            self._commit_crop_canvas()
 
     # --- LOCKED CROP & CANVAS EXPANSION HANDLERS ---
     def _activate_locked_crop(self, aspect_ratio: float | None, label: str):
@@ -3440,7 +3669,7 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Open a photo first to expand canvas")
             return
         self.viewport.expand_crop_canvas_bounds(0.14)
-        self.toast.show_message("Expanded canvas outward - click Apply Crop / Canvas when ready")
+        self.toast.show_message("Expanded canvas outward - press Crop or Enter when ready")
 
     def _cancel_crop_canvas(self):
         self.viewport.cancel_crop_mode()
@@ -3464,20 +3693,23 @@ class ImikeepWindow(QMainWindow):
 
         if has_transparent_expansion:
             msg_box = QMessageBox(self)
-            msg_box.setWindowTitle("Expand Photo / Fill Transparent Area")
+            msg_box.setWindowTitle("Fill Transparent Area")
             msg_box.setText(
-                "The canvas is larger than the original photo, creating empty transparent space around the edges."
+                "You expanded the canvas beyond the original photo bounds."
             )
             msg_box.setInformativeText(
-                "Would you like to AI-Expand (content-aware fill) the transparent area to extend the photo, or keep it transparent?"
+                "Would you like to fill the transparent area with the AI model, or keep it transparent?"
             )
-            btn_expand = msg_box.addButton("Expand Photo (Fill Transparent)", QMessageBox.AcceptRole)
+            btn_expand = msg_box.addButton("Fill Transparent with AI", QMessageBox.AcceptRole)
             btn_keep = msg_box.addButton("Keep Transparent", QMessageBox.DestructiveRole)
             btn_cancel = msg_box.addButton("Cancel", QMessageBox.RejectRole)
             msg_box.exec()
 
             clicked = msg_box.clickedButton()
             if clicked == btn_cancel:
+                self.viewport.dock_crop_btn.blockSignals(True)
+                self.viewport.dock_crop_btn.setChecked(True)
+                self.viewport.dock_crop_btn.blockSignals(False)
                 return
             fill_transparent = (clicked == btn_expand)
 
@@ -3571,7 +3803,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.set_live_preview_pixmap(pil_rgba_to_qpixmap(adjusted))
 
     def _reset_tone_sliders(self, silent: bool = False):
-        for k, (sld, lbl, name) in self.tone_sliders.items():
+        for _k, (sld, lbl, name) in self.tone_sliders.items():
             sld.blockSignals(True)
             sld.setValue(0)
             lbl.setText(f"{name}: 0%")
@@ -3585,7 +3817,7 @@ class ImikeepWindow(QMainWindow):
 
     def _commit_tone_adjustments(self):
         active_src = self.edited_image or self.current_image
-        if not active_src:
+        if not active_src or self._is_busy:
             return
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
         out_path = str((SESSION_DIR / f"tone_{int(time.time() * 1000)}.png").resolve())
@@ -3615,6 +3847,7 @@ class ImikeepWindow(QMainWindow):
         self._push_history(out_path)
         self.viewport.set_images(self.current_image, self.edited_image)
         self._refresh_filter_previews()
+        self.on_progress(100, "Complete", "Applied color grade and filter.")
         self.toast.show_message("Applied color grade and filter")
 
     def _pick_custom_backdrop(self):
@@ -3633,24 +3866,28 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message(f"Models folder set to {MODELS_DIR}")
 
     def handle_verify_or_download(self):
+        if self._is_busy:
+            return
         selected_model = MODELS_CATALOG[self.model_combo.currentIndex()]
         if not selected_model.get("files"):
-            self.progress_bar.setValue(100)
+            self.on_progress(100, "Ready", "Built-in engine requires zero download.")
             self.toast.show_message("Built-in engine requires zero download.")
             return
-        if is_model_installed(selected_model):
-            self.progress_bar.setValue(100)
+        installed_ok, missing = get_model_install_status(selected_model)
+        if installed_ok:
+            self.on_progress(100, "Verified", f"{selected_model['id']} is already installed locally.")
             self.toast.show_message(f"{selected_model['id']} is already installed locally.")
             self.update_model_info()
             return
 
         free_gb = get_free_gb(MODELS_DIR)
+        missing_txt = f"\n- Missing Components: {', '.join(missing)}" if missing else ""
         reply = QMessageBox.question(
             self,
             "Download Selected Model",
-            f"Download this model to your PC?\n\n"
+            f"Download missing files for this model to your PC?\n\n"
             f"- Model: {selected_model['name']}\n"
-            f"- Download Size: {selected_model['size']}\n"
+            f"- Full Package Size: {selected_model['size']}{missing_txt}\n"
             f"- Folder: {MODELS_DIR} ({free_gb} GB free)",
             QMessageBox.Yes | QMessageBox.No
         )
@@ -3666,30 +3903,36 @@ class ImikeepWindow(QMainWindow):
             )
             return
 
-        self.dl_model_btn.setEnabled(False)
-        self.viewport.dock_run_btn.setEnabled(False)
-        self.cancel_btn.setVisible(True)
-        self.progress_bar.setValue(0)
+        self._set_busy_state(True, "Downloading", "Connecting to Hugging Face...")
         self.dl_worker = DownloadWorker(selected_model)
         self.dl_worker.progress.connect(self.on_progress)
         self.dl_worker.finished.connect(self.on_dl_finished)
+        self.dl_worker.finished.connect(self.dl_worker.deleteLater)
         self.dl_worker.start()
 
     def update_model_info(self):
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
-        installed = is_model_installed(m) and bool(m.get("files"))
+        installed_ok, missing = get_model_install_status(m)
         free_gb = get_free_gb(MODELS_DIR)
-        cached_tag = " [Installed Locally]" if installed else f" [{free_gb} GB free]"
         if not m.get("files"):
             self.dl_model_btn.setText("Built-in & Ready Offline")
+            status_tag = " [Built-in Offline]"
+        elif installed_ok:
+            self.dl_model_btn.setText("Installed Locally")
+            status_tag = " [Installed Locally]"
         else:
-            self.dl_model_btn.setText("Installed Locally" if installed else f"Download Model ({m['size']})")
-        self.model_info.setText(f"Size: {m['size']}{cached_tag} | {m['license']}\n{m['desc']}")
+            total_req = len(m["files"])
+            present_cnt = total_req - len(missing)
+            if present_cnt > 0:
+                self.dl_model_btn.setText(f"Download Missing ({len(missing)}/{total_req} files)")
+                status_tag = f" [Partial: missing {', '.join(missing)}]"
+            else:
+                self.dl_model_btn.setText(f"Download Model ({m['size']})")
+                status_tag = f" [{free_gb} GB free]"
+        self.model_info.setText(f"Size: {m['size']}{status_tag} | {m['license']}\n{m['desc']}")
 
-    def on_dl_finished(self, ok: bool, reason: str):
-        self.dl_model_btn.setEnabled(True)
-        self.viewport.dock_run_btn.setEnabled(True)
-        self.cancel_btn.setVisible(False)
+    def on_dl_finished(self, ok: bool, _reason: str):
+        self._set_busy_state(False)
         self.update_model_info()
         if ok:
             self.toast.show_message("Selected model installed locally")
@@ -3699,8 +3942,7 @@ class ImikeepWindow(QMainWindow):
             self.dl_worker.cancel()
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
-        self.viewport.set_processing(False)
-        self.cancel_btn.setVisible(False)
+        self.phase_badge.setText("Phase: Cancelling...")
 
     # --- IMAGE LOADING, CLIPBOARD & HISTORY ---
     def open_photo(self):
@@ -3748,7 +3990,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.set_images(self.current_image, None)
         self._refresh_filter_previews()
         self._update_resolution_footer(path)
-        self.status_label.setText(f"Loaded: {os.path.basename(path)}")
+        self.on_progress(0, "Ready", f"Loaded: {os.path.basename(path)}")
 
     def _update_resolution_footer(self, path: str | None):
         if not path or not Path(path).exists():
@@ -3775,7 +4017,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.set_images(None, None)
         self._refresh_filter_previews()
         self._update_resolution_footer(None)
-        self.status_label.setText("Canvas cleared. Ready for Text-to-Image or a new photo.")
+        self.on_progress(0, "Idle", "Canvas cleared. Ready for Text-to-Image or a new photo.")
 
     def _push_history(self, new_path: str):
         if self.history_idx < len(self.history) - 1:
@@ -3789,6 +4031,8 @@ class ImikeepWindow(QMainWindow):
         self.viewport.hud_redo.setEnabled(0 <= self.history_idx < len(self.history) - 1)
 
     def undo_edit(self):
+        if self._is_busy:
+            return
         if self.history_idx > 0:
             self.history_idx -= 1
             step_path = self.history[self.history_idx]
@@ -3802,6 +4046,8 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message(f"Undo ({self.history_idx + 1}/{len(self.history)})")
 
     def redo_edit(self):
+        if self._is_busy:
+            return
         if 0 <= self.history_idx < len(self.history) - 1:
             self.history_idx += 1
             step_path = self.history[self.history_idx]
@@ -3821,8 +4067,28 @@ class ImikeepWindow(QMainWindow):
             return
         self.viewport.set_split_mode(checked)
 
-    # --- EXECUTION ---
+    # --- EXECUTION & THREAD-SAFE DEBOUNCING ---
+    def _set_busy_state(self, busy: bool, phase: str = "Idle", detail: str | None = None):
+        self._is_busy = busy
+        self.viewport.dock_run_btn.setEnabled(not busy)
+        self.dl_model_btn.setEnabled(not busy)
+        for btn in self._action_buttons:
+            btn.setEnabled(not busy)
+        self.cancel_btn.setVisible(busy)
+        self.viewport.set_processing(busy)
+        self.phase_badge.setText(f"Phase: {phase}")
+        if detail:
+            self.status_label.setText(detail)
+        if busy:
+            self.progress_bar.setRange(0, 0)
+        else:
+            if self.progress_bar.maximum() == 0:
+                self.progress_bar.setRange(0, 100)
+
     def run_quick_tool(self, tool_name: str, extra_param: str | None = None):
+        if self._is_busy:
+            self.toast.show_message("Please wait for the current action to finish")
+            return
         if tool_name in ("remove_bg", "replace_bg"):
             active_source = self.subject_source_image or self.edited_image or self.current_image
         else:
@@ -3841,10 +4107,14 @@ class ImikeepWindow(QMainWindow):
         )
 
     def run_edit(self):
+        if self._is_busy:
+            self.toast.show_message("Please wait for the current AI task to finish")
+            return
         active_source = self.edited_image or self.current_image
-        prompt_txt = self.viewport.prompt_input.toPlainText().strip()
-        if not active_source and not prompt_txt:
-            self.toast.show_message("Enter a prompt in the dock below, or open a photo")
+        prompt_txt = sanitize_prompt(self.viewport.prompt_input.toPlainText())
+        if not prompt_txt:
+            self.viewport.prompt_input.setFocus()
+            self.toast.show_message("Enter a prompt first to apply a local AI edit or generate")
             return
         self._record_recent_prompt(prompt_txt)
         self._start_worker(source_path=active_source, quick_tool=None)
@@ -3859,14 +4129,14 @@ class ImikeepWindow(QMainWindow):
         crop_box: tuple[int, int, int, int] | None = None,
         fill_transparent: bool = False,
     ):
+        if self._is_busy:
+            return
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
-        target_size = ASPECT_RATIOS[self.ar_combo.currentText()]
-        self.viewport.dock_run_btn.setEnabled(False)
-        self.dl_model_btn.setEnabled(False)
-        self.cancel_btn.setVisible(True)
-        self.viewport.set_processing(True)
+        target_size = ASPECT_RATIOS[self.viewport.dock_ar_combo.currentText()]
+        init_phase = f"Running {quick_tool.replace('_', ' ').title()}" if quick_tool else "Starting AI Engine"
+        self._set_busy_state(True, init_phase, "Initializing local worker...")
 
-        self.worker = EditWorker(
+        w = EditWorker(
             source_path,
             self.viewport.prompt_input.toPlainText().strip(),
             m,
@@ -3879,19 +4149,29 @@ class ImikeepWindow(QMainWindow):
             crop_box=crop_box,
             fill_transparent=fill_transparent,
         )
-        self.worker.progress.connect(self.on_progress)
-        self.worker.finished.connect(self.on_finished)
-        self.worker.start()
+        self.worker = w
+        self._retired_workers.append(w)
+        w.progress.connect(self.on_progress)
+        w.finished.connect(self.on_finished)
+        w.finished.connect(lambda _o, _c, ref=w: self._cleanup_worker_ref(ref))
+        w.finished.connect(w.deleteLater)
+        w.start()
 
-    def on_progress(self, val: int, msg: str):
-        self.progress_bar.setValue(val)
+    def _cleanup_worker_ref(self, ref: QThread):
+        if ref in self._retired_workers:
+            self._retired_workers.remove(ref)
+        if self.worker is ref:
+            self.worker = None
+
+    def on_progress(self, val: int, phase: str, msg: str):
+        if self.progress_bar.maximum() == 0:
+            self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(max(0, min(100, val)))
+        self.phase_badge.setText(f"Phase: {phase}")
         self.status_label.setText(msg)
 
     def on_finished(self, out_path: str, updated_cutout_path: str):
-        self.viewport.dock_run_btn.setEnabled(True)
-        self.dl_model_btn.setEnabled(True)
-        self.cancel_btn.setVisible(False)
-        self.viewport.set_processing(False)
+        self._set_busy_state(False)
         if not out_path or not Path(out_path).exists():
             return
 
@@ -3938,10 +4218,21 @@ class ImikeepWindow(QMainWindow):
             else:
                 im.save(save_path, "PNG")
 
-        self.status_label.setText(f"Exported locally to {save_path}")
+        self.on_progress(100, "Exported", f"Exported locally to {save_path}")
         self.toast.show_message(f"Saved {os.path.basename(save_path)}")
 
     def closeEvent(self, event):
+        save_config({
+            "window_width": self.width(),
+            "window_height": self.height(),
+            "active_tab": self.inspector_stack.currentIndex(),
+            "theme": self.theme_mode,
+            "simple_mode": self.simple_mode,
+            "edit_strength": self.strength_slider.value(),
+            "output_size": self.viewport.dock_ar_combo.currentText(),
+            "selected_model_id": MODELS_CATALOG[self.model_combo.currentIndex()]["id"],
+            "delete_cache_on_exit": self.delete_cache_cb.isChecked(),
+        })
         if self.dl_worker and self.dl_worker.isRunning():
             self.dl_worker.cancel()
             self.dl_worker.wait(1500)
