@@ -79,7 +79,7 @@ MODELS_CATALOG = [
         "repo": "builtin/local-opencv",
         "size": "0 MB (Built-in)",
         "license": "MIT - Zero Download",
-        "desc": "Instant local relighting, subject bokeh, smart brush cutout, color grading & 2x upscale.",
+        "desc": "Instant local relighting, portrait lens blur, smart cutout, color grading & 2x super-res.",
         "files": []
     },
     {
@@ -318,13 +318,21 @@ BACKDROP_PRESETS = [
 
 FILTER_PRESETS = [
     "Original",
+    "35mm Grain",
     "Kodak Portra",
     "Fuji Velvia",
+    "Cinestill 800T",
     "Teal & Orange",
-    "Noir B&W",
     "Golden Hour",
+    "Moody Matte",
     "Nordic Matte",
     "Cyber Tokyo",
+    "Pastel Dream",
+    "Emerald Forest",
+    "Warm Fade",
+    "Vintage Sepia",
+    "Noir B&W",
+    "Silver Halide",
 ]
 
 
@@ -528,6 +536,10 @@ def create_ui_icon(kind: str, color_hex: str = "#e2e8f0", size: int = 18) -> QIc
             p.setBrush(QBrush(QColor(color_hex)))
             p.drawEllipse(QPointF(x, cy), 2.1, 2.1)
             p.setBrush(Qt.NoBrush)
+    elif kind == "filters":
+        p.drawEllipse(QPointF(w * 0.40, h * 0.42), w * 0.22, h * 0.22)
+        p.drawEllipse(QPointF(w * 0.60, h * 0.42), w * 0.22, h * 0.22)
+        p.drawEllipse(QPointF(w * 0.50, h * 0.60), w * 0.22, h * 0.22)
     elif kind == "cutout":
         p.drawRect(QRectF(3.5, 3.5, w - 7, h - 7))
         p.drawLine(QPointF(2.0, 6.0), QPointF(6.0, 6.0))
@@ -649,7 +661,6 @@ def get_model_paths(model_info: dict) -> dict:
 
 
 def get_model_install_status(model_info: dict) -> tuple[bool, list[str]]:
-    """Returns (is_complete, list_of_missing_component_names)."""
     files = model_info.get("files", [])
     if not files:
         return True, []
@@ -834,6 +845,81 @@ def extract_accurate_subject_alpha(image_path: str, user_scribble_mask: np.ndarr
     return Image.fromarray(alpha_full, mode="L")
 
 
+def apply_portrait_lens_blur(orig_rgba: Image.Image, subject_alpha: Image.Image) -> Image.Image:
+    """
+    Smooth optical lens blur with feathered transition boundary and subtle bokeh highlight bloom,
+    avoiding harsh cutoff rings around the subject.
+    """
+    rgb_np = np.asarray(orig_rgba.convert("RGB"), dtype=np.float32)
+    h, w = rgb_np.shape[:2]
+
+    # Create a smooth optical depth/foreground matte by feathering the subject boundary
+    alpha_f = np.asarray(subject_alpha, dtype=np.float32) / 255.0
+    feather_k = max(11, (min(w, h) // 36) | 1)
+    soft_matte = cv2.GaussianBlur(alpha_f, (feather_k, feather_k), 0)
+    # Preserve inner subject core while keeping edge transition silky smooth
+    core = np.clip((alpha_f - 0.85) / 0.15, 0.0, 1.0)
+    matte = np.clip(np.maximum(soft_matte, core * 0.96), 0.0, 1.0)[..., None]
+
+    # Optical lens defocus with subtle highlight boost in out-of-focus regions
+    blur_k = max(15, (min(w, h) // 22) | 1)
+    defocused = cv2.GaussianBlur(rgb_np, (blur_k, blur_k), 0)
+    lum = (0.299 * defocused[..., 0] + 0.587 * defocused[..., 1] + 0.114 * defocused[..., 2]) / 255.0
+    bokeh_glow = np.clip((lum - 0.72) * 3.2, 0.0, 1.0)[..., None]
+    defocused = np.clip(defocused + defocused * bokeh_glow * 0.22, 0, 255)
+
+    blended = rgb_np * matte + defocused * (1.0 - matte)
+    out = Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+    if orig_rgba.mode == "RGBA":
+        out.putalpha(orig_rgba.split()[3])
+    return out
+
+
+def upscale_2x_super_detail(orig_rgba: Image.Image) -> Image.Image:
+    """
+    Real-time 2x detail-preserving super-resolution:
+    1) Edge-preserving bilateral denoise so source compression artifacts aren't enlarged.
+    2) High-precision 2x Lanczos upsampling.
+    3) Sobel edge-guided high-pass detail reconstruction (sharpens edges without haloing smooth skin).
+    4) Subtle LAB luminance micro-contrast boost.
+    """
+    has_alpha = orig_rgba.mode == "RGBA"
+    alpha_band = orig_rgba.split()[3] if has_alpha else None
+    w, h = orig_rgba.size
+    new_w, new_h = w * 2, h * 2
+
+    bgr = cv2.cvtColor(np.asarray(orig_rgba.convert("RGB")), cv2.COLOR_RGB2BGR)
+    clean_bgr = cv2.bilateralFilter(bgr, d=5, sigmaColor=24, sigmaSpace=5)
+    up_bgr = cv2.resize(clean_bgr, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+
+    # Edge-directed detail mask
+    gray = cv2.cvtColor(up_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    edge_mag = np.clip(np.sqrt(gx * gx + gy * gy) * 2.4, 0.0, 1.0)[..., None]
+
+    # High-pass detail layer blended primarily along structural edges
+    smooth_up = cv2.GaussianBlur(up_bgr.astype(np.float32), (0, 0), sigmaX=1.35)
+    high_pass = up_bgr.astype(np.float32) - smooth_up
+    gain = 0.35 + 1.15 * edge_mag
+    crisp_bgr = np.clip(up_bgr.astype(np.float32) + high_pass * gain, 0, 255).astype(np.uint8)
+
+    # Gentle CLAHE micro-contrast on L channel
+    lab = cv2.cvtColor(crisp_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.35, tileGridSize=(8, 8))
+    l_enh = cv2.addWeighted(l_ch, 0.72, clahe.apply(l_ch), 0.28, 0)
+    final_bgr = cv2.cvtColor(cv2.merge([l_enh, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+
+    out_rgb = Image.fromarray(cv2.cvtColor(final_bgr, cv2.COLOR_BGR2RGB), mode="RGB")
+    if has_alpha and alpha_band is not None:
+        up_alpha = alpha_band.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        out = out_rgb.convert("RGBA")
+        out.putalpha(up_alpha)
+        return out
+    return out_rgb.convert("RGBA")
+
+
 def expand_transparent_canvas(img: Image.Image, crop_box: tuple[int, int, int, int], fill_transparent: bool) -> Image.Image:
     left, top, right, bottom = crop_box
     new_w = max(16, right - left)
@@ -865,22 +951,39 @@ def expand_transparent_canvas(img: Image.Image, crop_box: tuple[int, int, int, i
     return Image.fromarray(final_rgb, mode="RGB").convert("RGBA")
 
 
-def apply_color_filter(rgb: Image.Image, filter_name: str) -> Image.Image:
-    if not filter_name or filter_name in ("Original", "None (Original)"):
-        return rgb.convert("RGB")
+def apply_color_filter(rgb: Image.Image, filter_name: str, intensity: float = 1.0) -> Image.Image:
+    base_rgb = rgb.convert("RGB")
+    alpha_blend = float(np.clip(intensity, 0.0, 1.0))
+    if not filter_name or filter_name in ("Original", "None (Original)") or alpha_blend <= 0.005:
+        return base_rgb
 
-    arr = np.asarray(rgb.convert("RGB"), dtype=np.float32)
+    arr = np.asarray(base_rgb, dtype=np.float32)
 
-    if filter_name == "Kodak Portra":
+    if filter_name == "35mm Grain":
+        arr = arr * 0.94 + 10.0
+        arr[..., 0] *= 1.08
+        arr[..., 1] *= 1.02
+        arr[..., 2] *= 0.91
+        rng = np.random.default_rng(42)
+        noise = rng.normal(0.0, 7.0, size=(arr.shape[0], arr.shape[1], 1)).astype(np.float32)
+        arr = arr + noise
+    elif filter_name == "Kodak Portra":
         arr = arr * 0.94 + 10.0
         arr[..., 0] *= 1.08
         arr[..., 1] *= 1.02
         arr[..., 2] *= 0.91
     elif filter_name == "Fuji Velvia":
-        rgb_enh = ImageEnhance.Color(rgb.convert("RGB")).enhance(1.42)
+        rgb_enh = ImageEnhance.Color(base_rgb).enhance(1.42)
         rgb_enh = ImageEnhance.Contrast(rgb_enh).enhance(1.18)
         arr = np.asarray(rgb_enh, dtype=np.float32)
         arr[..., 2] *= 1.06
+    elif filter_name == "Cinestill 800T":
+        lum = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
+        sh = np.clip((0.55 - lum) * 1.8, 0.0, 1.0)
+        hi = np.clip((lum - 0.65) * 2.5, 0.0, 1.0)
+        arr[..., 0] = arr[..., 0] * 0.94 + hi * 26.0
+        arr[..., 1] = arr[..., 1] * 1.02 + sh * 10.0
+        arr[..., 2] = arr[..., 2] * 1.14 + sh * 24.0
     elif filter_name == "Teal & Orange":
         lum = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
         hi = np.clip((lum - 0.45) * 1.8, 0.0, 1.0)
@@ -888,24 +991,56 @@ def apply_color_filter(rgb: Image.Image, filter_name: str) -> Image.Image:
         arr[..., 0] += hi * 28.0 - sh * 20.0
         arr[..., 1] += sh * 10.0
         arr[..., 2] += sh * 30.0 - hi * 24.0
-    elif filter_name == "Noir B&W":
-        lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
-        lum = ((lum - 128.0) * 1.30) + 122.0
-        arr = np.stack([lum, lum, lum], axis=-1)
     elif filter_name == "Golden Hour":
         arr[..., 0] = arr[..., 0] * 1.16 + 10.0
         arr[..., 1] = arr[..., 1] * 1.05 + 4.0
         arr[..., 2] = arr[..., 2] * 0.80
+    elif filter_name == "Moody Matte":
+        rgb_enh = ImageEnhance.Color(base_rgb).enhance(0.76)
+        arr = np.asarray(rgb_enh, dtype=np.float32) * 0.86 + 18.0
+        arr[..., 0] *= 0.97
+        arr[..., 2] *= 1.05
     elif filter_name == "Nordic Matte":
-        rgb_enh = ImageEnhance.Color(rgb.convert("RGB")).enhance(0.72)
+        rgb_enh = ImageEnhance.Color(base_rgb).enhance(0.72)
         arr = np.asarray(rgb_enh, dtype=np.float32) * 0.88 + 22.0
         arr[..., 2] *= 1.09
     elif filter_name == "Cyber Tokyo":
         arr[..., 0] *= 1.10
         arr[..., 1] *= 0.88
         arr[..., 2] = arr[..., 2] * 1.24 + 14.0
+    elif filter_name == "Pastel Dream":
+        rgb_enh = ImageEnhance.Color(base_rgb).enhance(0.84)
+        arr = np.asarray(rgb_enh, dtype=np.float32) * 0.90 + 24.0
+        arr[..., 0] *= 1.06
+        arr[..., 2] *= 1.05
+    elif filter_name == "Emerald Forest":
+        arr[..., 0] *= 0.90
+        arr[..., 1] = arr[..., 1] * 1.12 + 5.0
+        arr[..., 2] *= 0.88
+    elif filter_name == "Warm Fade":
+        arr = arr * 0.89 + 20.0
+        arr[..., 0] *= 1.09
+        arr[..., 1] *= 1.03
+        arr[..., 2] *= 0.86
+    elif filter_name == "Vintage Sepia":
+        r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+        sr = 0.393 * r + 0.769 * g + 0.189 * b
+        sg = 0.349 * r + 0.686 * g + 0.168 * b
+        sb = 0.272 * r + 0.534 * g + 0.131 * b
+        arr = np.stack([sr, sg, sb], axis=-1) * 0.94 + 8.0
+    elif filter_name == "Noir B&W":
+        lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        lum = ((lum - 128.0) * 1.30) + 122.0
+        arr = np.stack([lum, lum, lum], axis=-1)
+    elif filter_name == "Silver Halide":
+        lum = 0.22 * arr[..., 0] + 0.64 * arr[..., 1] + 0.14 * arr[..., 2]
+        lum = ((lum - 128.0) * 1.52) + 128.0
+        arr = np.stack([lum, lum, lum], axis=-1)
 
-    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+    filtered_img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+    if alpha_blend >= 0.995:
+        return filtered_img
+    return Image.blend(base_rgb, filtered_img, alpha_blend)
 
 
 def apply_tone_adjustments(
@@ -924,10 +1059,11 @@ def apply_tone_adjustments(
     sharpness: float = 0.0,
     vignette: float = 0.0,
     filter_name: str = "Original",
+    filter_intensity: float = 1.0,
 ) -> Image.Image:
     has_alpha = img.mode == "RGBA"
     alpha_band = img.split()[3] if has_alpha else None
-    rgb = apply_color_filter(img.convert("RGB"), filter_name)
+    rgb = apply_color_filter(img.convert("RGB"), filter_name, intensity=filter_intensity)
 
     if abs(exposure) > 0.01:
         rgb = ImageEnhance.Brightness(rgb).enhance(1.0 + exposure * 0.45)
@@ -1058,8 +1194,8 @@ class FilterCardButton(QToolButton):
         self.setText(label_text)
         self.setCheckable(True)
         self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        self.setIconSize(QSize(78, 52))
-        self.setFixedSize(90, 82)
+        self.setIconSize(QSize(162, 102))
+        self.setFixedSize(174, 134)
         self.setCursor(Qt.PointingHandCursor)
         self.apply_theme("dark")
 
@@ -1070,9 +1206,9 @@ class FilterCardButton(QToolButton):
                     background-color: #f1f5f9;
                     color: #1e293b;
                     border: 1.5px solid #cbd5e1;
-                    border-radius: 9px;
-                    padding: 4px 3px 3px 3px;
-                    font-size: 10px;
+                    border-radius: 10px;
+                    padding: 5px 4px 4px 4px;
+                    font-size: 11px;
                     font-weight: 600;
                 }
                 QToolButton:hover {
@@ -1091,9 +1227,9 @@ class FilterCardButton(QToolButton):
                     background-color: #191e2b;
                     color: #cbd5e1;
                     border: 1.5px solid #2e374d;
-                    border-radius: 9px;
-                    padding: 4px 3px 3px 3px;
-                    font-size: 10px;
+                    border-radius: 10px;
+                    padding: 5px 4px 4px 4px;
+                    font-size: 11px;
                     font-weight: 600;
                 }
                 QToolButton:hover {
@@ -1215,7 +1351,7 @@ class ToastNotification(QFrame):
 
 
 class DownloadWorker(QThread):
-    progress = Signal(int, str, str)  # (pct, phase_tag, detail_msg)
+    progress = Signal(int, str, str)
     finished = Signal(bool, str)
 
     def __init__(self, model_info: dict):
@@ -1351,8 +1487,8 @@ class DownloadWorker(QThread):
 
 
 class EditWorker(QThread):
-    progress = Signal(int, str, str)  # (pct, phase_tag, detail_msg)
-    finished = Signal(str, str)  # (output_image_path, updated_cutout_rgba_path)
+    progress = Signal(int, str, str)
+    finished = Signal(str, str)
 
     def __init__(
         self,
@@ -1555,14 +1691,12 @@ class EditWorker(QThread):
             with Image.open(self.image_path) as im:
                 orig = im.convert("RGBA")
 
-            if self.quick_tool == "bokeh":
-                self.progress.emit(35, "Segmenting", "Segmenting subject and applying optical bokeh...")
+            if self.quick_tool == "lens_blur":
+                self.progress.emit(35, "Lens Blur", "Computing feathered depth matte & optical lens defocus...")
                 subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
-                blur_radius = max(6, min(16, int(orig.width * 0.012)))
-                blurred_bg = orig.filter(ImageFilter.GaussianBlur(radius=blur_radius))
-                final_img = Image.composite(orig, blurred_bg, subject_alpha)
+                final_img = apply_portrait_lens_blur(orig, subject_alpha)
                 updated_cutout_path = ""
-                msg = "Applied DSLR Portrait Bokeh."
+                msg = "Applied Portrait Lens Blur."
             elif self.quick_tool == "remove_bg":
                 self.progress.emit(40, "Cutout", "Running object-aware edge-guided subject cutout...")
                 subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
@@ -1594,23 +1728,12 @@ class EditWorker(QThread):
                 bg = self._build_backdrop_image(fg.size, bg_spec)
                 final_img = Image.alpha_composite(bg, fg)
                 msg = "Applied clean studio backdrop."
-            elif self.quick_tool == "enhance":
-                self.progress.emit(50, "Enhancing", "Balancing local contrast, exposure and sharpness...")
-                rgb = orig.convert("RGB")
-                rgb = ImageEnhance.Contrast(rgb).enhance(1.16)
-                rgb = ImageEnhance.Color(rgb).enhance(1.14)
-                rgb = ImageEnhance.Sharpness(rgb).enhance(1.25)
-                final_img = rgb.convert("RGBA")
-                updated_cutout_path = ""
-                msg = "Applied Auto-Enhance."
             elif self.quick_tool == "upscale":
-                self.progress.emit(50, "Upscaling 2x", "Upscaling resolution 2x with crisp detail sharpening...")
+                self.progress.emit(45, "Super-Res 2x", "Running edge-directed 2x super-resolution...")
                 w, h = orig.size
-                up = orig.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
-                up = up.filter(ImageFilter.UnsharpMask(radius=1.4, percent=120, threshold=3))
-                final_img = up
+                final_img = upscale_2x_super_detail(orig)
                 updated_cutout_path = ""
-                msg = f"Upscaled 2x to {w * 2}x{h * 2} px."
+                msg = f"Upscaled 2x with detail reconstruction to {w * 2}x{h * 2} px."
             elif self.quick_tool == "skin_smooth":
                 self.progress.emit(50, "Smoothing Skin", "Applying natural frequency-preserving skin smoothing...")
                 bgr = cv2.cvtColor(np.asarray(orig.convert("RGB")), cv2.COLOR_RGB2BGR)
@@ -1625,16 +1748,6 @@ class EditWorker(QThread):
                 final_img = apply_tone_adjustments(orig, exposure=0.14, warmth=0.36, highlights=0.18, vignette=0.22)
                 updated_cutout_path = ""
                 msg = "Applied Golden Key Relight."
-            elif self.quick_tool == "film_grain":
-                self.progress.emit(50, "Film Grain", "Adding organic 35mm film grain...")
-                graded = apply_color_filter(orig.convert("RGB"), "Kodak Portra")
-                arr = np.asarray(graded, dtype=np.float32)
-                rng = np.random.default_rng(42)
-                noise = rng.normal(0.0, 6.5, size=(arr.shape[0], arr.shape[1], 1)).astype(np.float32)
-                arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
-                final_img = Image.fromarray(arr, mode="RGB").convert("RGBA")
-                updated_cutout_path = ""
-                msg = "Applied 35mm Film Grain."
             elif self.quick_tool == "rotate":
                 self.progress.emit(60, "Rotating", "Rotating 90 degrees clockwise...")
                 final_img = orig.rotate(-90, expand=True)
@@ -1936,7 +2049,7 @@ class InteractiveViewport(QWidget):
         hud_lay.addWidget(self.hud_clear)
         self.hud.hide()
 
-        # 2. BOTTOM FLOATING AI PROMPT BAR (Prompt + Output Size + Crop + Run)
+        # 2. BOTTOM FLOATING AI PROMPT BAR
         self.prompt_dock = DraggableDock(self, "BottomPromptDock")
         pd_lay = QVBoxLayout(self.prompt_dock)
         pd_lay.setContentsMargins(12, 9, 12, 9)
@@ -2777,7 +2890,7 @@ class ImikeepWindow(QMainWindow):
         body_lay = QHBoxLayout()
         body_lay.setSpacing(12)
 
-        # 1. LEFT TOOL RAIL
+        # 1. LEFT TOOL RAIL (5 Separate Tabs: AI Studio, Tone, Filters, Cutout & Crop, Settings)
         self.tool_rail = QFrame()
         self.tool_rail.setObjectName("CardPanel")
         self.tool_rail.setFixedWidth(108)
@@ -2790,9 +2903,10 @@ class ImikeepWindow(QMainWindow):
         self.nav_btns = []
         nav_specs = [
             ("AI Studio", "studio", 0),
-            ("Tone &\nFilters", "tone", 1),
-            ("Cutout &\nCrop", "cutout", 2),
-            ("Settings", "settings", 3),
+            ("Tone", "tone", 1),
+            ("Filters", "filters", 2),
+            ("Cutout &\nCrop", "cutout", 3),
+            ("Settings", "settings", 4),
         ]
         for label_txt, icon_kind, idx in nav_specs:
             nb = QToolButton()
@@ -2801,7 +2915,7 @@ class ImikeepWindow(QMainWindow):
             nb.setIconSize(QSize(20, 20))
             nb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             nb.setCheckable(True)
-            nb.setFixedSize(92, 68)
+            nb.setFixedSize(92, 64)
             nb.setCursor(Qt.PointingHandCursor)
             self.nav_group.addButton(nb, idx)
             rail_lay.addWidget(nb)
@@ -2849,6 +2963,7 @@ class ImikeepWindow(QMainWindow):
         self.inspector_stack = QStackedWidget()
         self.inspector_stack.addWidget(self._build_ai_studio_page())
         self.inspector_stack.addWidget(self._build_tone_adjust_page())
+        self.inspector_stack.addWidget(self._build_filters_page())
         self.inspector_stack.addWidget(self._build_cutout_crop_page())
         self.inspector_stack.addWidget(self._build_settings_page())
         self.inspector_stack.setCurrentIndex(saved_tab)
@@ -3007,16 +3122,14 @@ class ImikeepWindow(QMainWindow):
         q_grid = QGridLayout()
         q_grid.setSpacing(6)
         quick_specs = [
-            ("DSLR Bokeh", "bokeh"),
-            ("Auto-Enhance", "enhance"),
+            ("Portrait Lens Blur", "lens_blur"),
             ("2x Upscale", "upscale"),
             ("Skin Smooth", "skin_smooth"),
             ("Relight Warm", "relight_warm"),
-            ("35mm Grain", "film_grain"),
         ]
         for idx, (q_label, q_code) in enumerate(quick_specs):
             qb = QPushButton(q_label)
-            qb.setMinimumHeight(36)
+            qb.setMinimumHeight(38)
             qb.setCursor(Qt.PointingHandCursor)
             qb.clicked.connect(lambda _c=False, tool=q_code: self.run_quick_tool(tool))
             q_grid.addWidget(qb, idx // 2, idx % 2)
@@ -3037,48 +3150,20 @@ class ImikeepWindow(QMainWindow):
             self._preset_slots[idx] = slot
             btn.clicked.connect(slot)
 
-    # --- INSPECTOR PAGE 1: COLOR GRADING + LIVE FILTER PREVIEWS ---
+    # --- INSPECTOR PAGE 1: TONE ADJUSTMENTS ---
     def _build_tone_adjust_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
 
-        title = QLabel("Color Grading & Filters")
+        title = QLabel("Tone & Light Adjustments")
         title.setFont(QFont("Segoe UI", 13, QFont.Bold))
         lay.addWidget(title)
 
-        sub = QLabel("Select a filter card or drag sliders. Double-click any bar to reset.")
+        sub = QLabel("Drag sliders to fine-tune light & color. Double-click any bar to reset.")
         sub.setWordWrap(True)
         lay.addWidget(sub)
-
-        f_scroll = QScrollArea()
-        f_scroll.setFixedHeight(104)
-        f_scroll.setWidgetResizable(True)
-        f_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        f_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        f_scroll.setFrameShape(QFrame.NoFrame)
-        f_scroll.setStyleSheet("background: transparent;")
-
-        f_container = QWidget()
-        f_container.setStyleSheet("background: transparent;")
-        f_row = QHBoxLayout(f_container)
-        f_row.setContentsMargins(0, 0, 0, 4)
-        f_row.setSpacing(6)
-
-        self.filter_group = QButtonGroup(self)
-        self.filter_group.setExclusive(True)
-        for fname in FILTER_PRESETS:
-            fb = FilterCardButton(fname)
-            if fname == "Original":
-                fb.setChecked(True)
-            fb.clicked.connect(lambda _c=False, fn=fname: self._select_filter_preset(fn))
-            self.filter_group.addButton(fb)
-            f_row.addWidget(fb)
-            self.filter_thumbs[fname] = fb
-
-        f_scroll.setWidget(f_container)
-        lay.addWidget(f_scroll)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -3132,7 +3217,7 @@ class ImikeepWindow(QMainWindow):
         self.reset_tone_btn.setCursor(Qt.PointingHandCursor)
         self.reset_tone_btn.clicked.connect(self._reset_tone_sliders)
 
-        self.commit_tone_btn = QPushButton("Apply Grade & Filter")
+        self.commit_tone_btn = QPushButton("Apply Tone & Filter")
         self.commit_tone_btn.setMinimumHeight(38)
         self.commit_tone_btn.setCursor(Qt.PointingHandCursor)
         self.commit_tone_btn.clicked.connect(self._commit_tone_adjustments)
@@ -3143,7 +3228,87 @@ class ImikeepWindow(QMainWindow):
         lay.addLayout(btn_row)
         return page
 
-    # --- INSPECTOR PAGE 2: SMART CUTOUT, BRUSH & LOCKED CROP / EXPAND ---
+    # --- INSPECTOR PAGE 2: DEDICATED FILTERS TAB (LARGE SIDEBAR PREVIEWS + INTENSITY) ---
+    def _build_filters_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        title = QLabel("Creative & Film Filters")
+        title.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        lay.addWidget(title)
+
+        sub = QLabel("Click any live preview card and adjust Filter Intensity below.")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        intensity_box = QFrame()
+        intensity_box.setObjectName("PromptCard")
+        ib_lay = QVBoxLayout(intensity_box)
+        ib_lay.setContentsMargins(10, 8, 10, 8)
+        ib_lay.setSpacing(5)
+
+        self.filter_intensity_lbl = QLabel("Filter Intensity: 100%")
+        self.filter_intensity_lbl.setStyleSheet("font-size: 11px; font-weight: 700;")
+        self.filter_intensity_slider = GradientSlider(
+            stops=[(0.0, "#64748b"), (0.5, "#6366f1"), (1.0, "#ec4899")],
+            default_val=100,
+        )
+        self.filter_intensity_slider.setRange(0, 100)
+        self.filter_intensity_slider.setValue(100)
+        self.filter_intensity_slider.valueChanged.connect(self._on_filter_intensity_changed)
+        self.filter_intensity_slider.doubleClicked.connect(lambda: self.toast.show_message("Reset Filter Intensity to 100%"))
+
+        ib_lay.addWidget(self.filter_intensity_lbl)
+        ib_lay.addWidget(self.filter_intensity_slider)
+        lay.addWidget(intensity_box)
+
+        f_scroll = QScrollArea()
+        f_scroll.setWidgetResizable(True)
+        f_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        f_scroll.setFrameShape(QFrame.NoFrame)
+        f_scroll.setStyleSheet("background: transparent;")
+
+        f_container = QWidget()
+        f_container.setStyleSheet("background: transparent;")
+        f_grid = QGridLayout(f_container)
+        f_grid.setContentsMargins(0, 2, 4, 4)
+        f_grid.setSpacing(8)
+
+        self.filter_group = QButtonGroup(self)
+        self.filter_group.setExclusive(True)
+        for idx, fname in enumerate(FILTER_PRESETS):
+            fb = FilterCardButton(fname)
+            if fname == "Original":
+                fb.setChecked(True)
+            fb.clicked.connect(lambda _c=False, fn=fname: self._select_filter_preset(fn))
+            self.filter_group.addButton(fb)
+            f_grid.addWidget(fb, idx // 2, idx % 2)
+            self.filter_thumbs[fname] = fb
+
+        f_scroll.setWidget(f_container)
+        lay.addWidget(f_scroll, stretch=1)
+
+        f_btn_row = QHBoxLayout()
+        f_btn_row.setSpacing(8)
+        self.reset_filter_btn = QPushButton("Reset Filter")
+        self.reset_filter_btn.setMinimumHeight(38)
+        self.reset_filter_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_filter_btn.clicked.connect(self._reset_filter_only)
+
+        self.commit_filter_btn = QPushButton("Apply Filter")
+        self.commit_filter_btn.setMinimumHeight(38)
+        self.commit_filter_btn.setCursor(Qt.PointingHandCursor)
+        self.commit_filter_btn.clicked.connect(self._commit_tone_adjustments)
+        self._action_buttons.append(self.commit_filter_btn)
+
+        f_btn_row.addWidget(self.reset_filter_btn, stretch=1)
+        f_btn_row.addWidget(self.commit_filter_btn, stretch=2)
+        lay.addLayout(f_btn_row)
+        return page
+
+    # --- INSPECTOR PAGE 3: SMART CUTOUT, BRUSH & LOCKED CROP / EXPAND ---
     def _build_cutout_crop_page(self) -> QWidget:
         page = QWidget()
         scroll = QScrollArea(page)
@@ -3312,7 +3477,7 @@ class ImikeepWindow(QMainWindow):
         scroll.setWidget(inner)
         return page
 
-    # --- INSPECTOR PAGE 3: SETTINGS & LOCAL MODELS ---
+    # --- INSPECTOR PAGE 4: SETTINGS & LOCAL MODELS ---
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -3414,7 +3579,7 @@ class ImikeepWindow(QMainWindow):
 
     def switch_inspector_page(self, idx: int):
         save_config({"active_tab": int(idx)})
-        if idx != 2:
+        if idx != 3:
             if self.viewport.brush_mode != "off":
                 self.brush_off_btn.setChecked(True)
                 self.viewport.set_brush_mode("off")
@@ -3574,6 +3739,7 @@ class ImikeepWindow(QMainWindow):
         self.privacy_pill.setStyleSheet(f"background: {badge_bg}; color: {badge_fg}; padding: 5px 10px; border-radius: 8px; font-weight: 600; font-size: 11px;")
         self.save_top_btn.setStyleSheet(primary_btn_css)
         self.commit_tone_btn.setStyleSheet(primary_btn_css)
+        self.commit_filter_btn.setStyleSheet(primary_btn_css)
         self.remove_bg_btn.setStyleSheet(primary_btn_css)
         self.apply_brush_cutout_btn.setStyleSheet(primary_btn_css)
         self.apply_crop_btn.setStyleSheet(primary_btn_css)
@@ -3585,7 +3751,7 @@ class ImikeepWindow(QMainWindow):
         for fl in (self.footer_res_lbl, self.footer_engine_lbl, self.footer_ram_lbl):
             fl.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
 
-        for nb, ikind in zip(self.nav_btns, ("studio", "tone", "cutout", "settings")):
+        for nb, ikind in zip(self.nav_btns, ("studio", "tone", "filters", "cutout", "settings")):
             nb.setIcon(create_ui_icon(ikind, nav_icon_col, 20))
 
         for fb in self.filter_thumbs.values():
@@ -3752,26 +3918,30 @@ class ImikeepWindow(QMainWindow):
         self.viewport.set_brush_mode("off")
         self._start_worker(source_path=src, quick_tool="remove_bg", scribble_mask=scribble)
 
-    # --- LIVE FILTER PREVIEWS & TONE SLIDERS ---
+    # --- LARGE LIVE FILTER PREVIEWS, INTENSITY & TONE SLIDERS ---
     def _refresh_filter_previews(self):
         src = self.edited_image or self.current_image
         if src and Path(src).exists():
             with Image.open(src) as im:
-                base = ImageOps.fit(im.convert("RGB"), (78, 52), method=Image.Resampling.LANCZOS)
+                base = ImageOps.fit(im.convert("RGB"), (162, 102), method=Image.Resampling.LANCZOS)
         else:
-            base = Image.new("RGB", (78, 52))
+            base = Image.new("RGB", (162, 102))
             draw = ImageDraw.Draw(base)
-            for xx in range(78):
-                draw.line([(xx, 0), (xx, 52)], fill=(int(45 + xx * 2.3), int(95 + xx * 1.3), int(185 - xx * 1.4)))
+            for xx in range(162):
+                draw.line([(xx, 0), (xx, 102)], fill=(int(45 + xx * 1.15), int(95 + xx * 0.65), int(185 - xx * 0.72)))
 
         for fname, btn in self.filter_thumbs.items():
-            filtered = apply_color_filter(base, fname)
+            filtered = apply_color_filter(base, fname, intensity=1.0)
             pix = pil_rgb_to_qpixmap(filtered)
             btn.setIcon(QIcon(pix))
-            btn.setIconSize(QSize(78, 52))
+            btn.setIconSize(QSize(162, 102))
 
     def _select_filter_preset(self, fname: str):
         self.active_filter = fname
+        self._update_live_tone_preview()
+
+    def _on_filter_intensity_changed(self, val: int):
+        self.filter_intensity_lbl.setText(f"Filter Intensity: {val}%")
         self._update_live_tone_preview()
 
     def _on_tone_slider_moved(self, key: str, val: int, lbl: QLabel, name: str):
@@ -3799,8 +3969,20 @@ class ImikeepWindow(QMainWindow):
                 sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
                 vignette=self.tone_sliders["vignette"][0].value() / 100.0,
                 filter_name=self.active_filter,
+                filter_intensity=self.filter_intensity_slider.value() / 100.0,
             )
         self.viewport.set_live_preview_pixmap(pil_rgba_to_qpixmap(adjusted))
+
+    def _reset_filter_only(self):
+        self.active_filter = "Original"
+        if "Original" in self.filter_thumbs:
+            self.filter_thumbs["Original"].setChecked(True)
+        self.filter_intensity_slider.blockSignals(True)
+        self.filter_intensity_slider.setValue(100)
+        self.filter_intensity_lbl.setText("Filter Intensity: 100%")
+        self.filter_intensity_slider.blockSignals(False)
+        self._update_live_tone_preview()
+        self.toast.show_message("Reset filter to Original")
 
     def _reset_tone_sliders(self, silent: bool = False):
         for _k, (sld, lbl, name) in self.tone_sliders.items():
@@ -3811,6 +3993,10 @@ class ImikeepWindow(QMainWindow):
         self.active_filter = "Original"
         if "Original" in self.filter_thumbs:
             self.filter_thumbs["Original"].setChecked(True)
+        self.filter_intensity_slider.blockSignals(True)
+        self.filter_intensity_slider.setValue(100)
+        self.filter_intensity_lbl.setText("Filter Intensity: 100%")
+        self.filter_intensity_slider.blockSignals(False)
         self.viewport.set_live_preview_pixmap(None)
         if not silent:
             self.toast.show_message("Reset all sliders and filters")
@@ -3838,6 +4024,7 @@ class ImikeepWindow(QMainWindow):
                 sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
                 vignette=self.tone_sliders["vignette"][0].value() / 100.0,
                 filter_name=self.active_filter,
+                filter_intensity=self.filter_intensity_slider.value() / 100.0,
             )
         adjusted.save(out_path, "PNG")
         self._reset_tone_sliders(silent=True)
@@ -4097,7 +4284,7 @@ class ImikeepWindow(QMainWindow):
         if not active_source:
             self.toast.show_message("Open a photo first")
             return
-        scribble = self.viewport.get_scribble_mask() if tool_name in ("remove_bg", "replace_bg", "bokeh") else None
+        scribble = self.viewport.get_scribble_mask() if tool_name in ("remove_bg", "replace_bg", "lens_blur") else None
         self._start_worker(
             source_path=active_source,
             quick_tool=tool_name,
