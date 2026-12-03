@@ -31,7 +31,7 @@ from PySide6.QtGui import (
     QPainterPath, QKeySequence, QShortcut, QLinearGradient, QImage
 )
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QDialog, QDialogButtonBox,
     QLabel, QPushButton, QComboBox, QCheckBox, QSlider,
     QFileDialog, QProgressBar, QFrame, QMessageBox, QSizePolicy,
     QGraphicsOpacityEffect, QStackedWidget, QButtonGroup,
@@ -333,6 +333,29 @@ FILTER_PRESETS = [
     "Vintage Sepia",
     "Noir B&W",
     "Silver Halide",
+    "Arctic Clean",
+    "Soft Cream",
+    "Olive Film",
+    "Muted Editorial",
+    "Cinematic Teal",
+    "Deep Blue",
+    "Rose Gold",
+    "Lavender Haze",
+    "Peach Glow",
+    "Summer Film",
+    "Rainy Day",
+    "Classic Chrome",
+    "Faded Polaroid",
+    "High-Key",
+    "Low-Key",
+    "Bleach Bypass",
+    "Cross Process",
+    "Infrared",
+    "Dreamy Soft",
+    "Urban Grit",
+    "Copper Cinema",
+    "Desert Sand",
+    "Midnight Mono",
 ]
 
 
@@ -1037,6 +1060,95 @@ def apply_color_filter(rgb: Image.Image, filter_name: str, intensity: float = 1.
         lum = ((lum - 128.0) * 1.52) + 128.0
         arr = np.stack([lum, lum, lum], axis=-1)
 
+    elif filter_name == "Arctic Clean":
+        arr[..., 0] *= 0.94
+        arr[..., 1] *= 1.01
+        arr[..., 2] = arr[..., 2] * 1.10 + 5
+    elif filter_name == "Soft Cream":
+        arr = arr * 0.91 + 18
+        arr[..., 0] *= 1.05
+        arr[..., 2] *= 0.94
+    elif filter_name == "Olive Film":
+        arr[..., 0] *= 1.02
+        arr[..., 1] = arr[..., 1] * 1.08 + 4
+        arr[..., 2] *= 0.88
+    elif filter_name == "Muted Editorial":
+        arr = np.asarray(ImageEnhance.Color(base_rgb).enhance(0.62), dtype=np.float32)
+        arr = arr * 0.93 + 12
+    elif filter_name == "Cinematic Teal":
+        arr[..., 0] *= 0.90
+        arr[..., 1] = arr[..., 1] * 1.04 + 3
+        arr[..., 2] = arr[..., 2] * 1.16 + 8
+    elif filter_name == "Deep Blue":
+        arr[..., 0] *= 0.86
+        arr[..., 1] *= 0.96
+        arr[..., 2] = arr[..., 2] * 1.20 + 8
+    elif filter_name == "Rose Gold":
+        arr[..., 0] = arr[..., 0] * 1.12 + 8
+        arr[..., 1] *= 1.01
+        arr[..., 2] *= 0.96
+    elif filter_name == "Lavender Haze":
+        arr[..., 0] = arr[..., 0] * 1.04 + 8
+        arr[..., 1] *= 0.97
+        arr[..., 2] = arr[..., 2] * 1.12 + 9
+    elif filter_name == "Peach Glow":
+        arr[..., 0] = arr[..., 0] * 1.10 + 8
+        arr[..., 1] = arr[..., 1] * 1.03 + 3
+        arr[..., 2] *= 0.91
+    elif filter_name == "Summer Film":
+        arr = arr * 0.96 + 5
+        arr[..., 0] *= 1.06
+        arr[..., 1] *= 1.04
+        arr[..., 2] *= 0.95
+    elif filter_name == "Rainy Day":
+        arr = np.asarray(ImageEnhance.Color(base_rgb).enhance(0.72), dtype=np.float32)
+        arr[..., 0] *= 0.93
+        arr[..., 2] = arr[..., 2] * 1.08 + 6
+    elif filter_name == "Classic Chrome":
+        arr = np.asarray(ImageEnhance.Color(base_rgb).enhance(0.78), dtype=np.float32)
+        arr = arr * 0.96 + 5
+        arr[..., 1] *= 1.02
+    elif filter_name == "Faded Polaroid":
+        arr = arr * 0.84 + 28
+        arr[..., 0] *= 1.05
+        arr[..., 2] *= 0.96
+    elif filter_name == "High-Key":
+        arr = arr * 1.12 + 18
+        arr = np.asarray(ImageEnhance.Contrast(Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))).enhance(0.92), dtype=np.float32)
+    elif filter_name == "Low-Key":
+        arr = arr * 0.78
+        arr = np.asarray(ImageEnhance.Contrast(Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))).enhance(1.18), dtype=np.float32)
+    elif filter_name == "Bleach Bypass":
+        gray = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        arr = arr * 0.55 + gray[..., None] * 0.45
+        arr = (arr - 128) * 1.28 + 128
+    elif filter_name == "Cross Process":
+        arr[..., 0] = np.sqrt(np.clip(arr[..., 0], 0, 255) / 255.0) * 255
+        arr[..., 1] = (arr[..., 1] / 255.0) ** 1.12 * 255
+        arr[..., 2] = (arr[..., 2] / 255.0) ** 0.88 * 255
+    elif filter_name == "Infrared":
+        lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        arr = np.stack([lum * 1.05, lum * 0.98, lum * 0.90], axis=-1)
+    elif filter_name == "Dreamy Soft":
+        soft = cv2.GaussianBlur(arr, (0, 0), 2.0)
+        arr = arr * 0.72 + soft * 0.28
+        arr = arr * 1.04 + 7
+    elif filter_name == "Urban Grit":
+        arr = np.asarray(ImageEnhance.Color(base_rgb).enhance(0.78), dtype=np.float32)
+        arr = (arr - 118) * 1.24 + 118
+    elif filter_name == "Copper Cinema":
+        arr[..., 0] = arr[..., 0] * 1.12 + 7
+        arr[..., 1] = arr[..., 1] * 1.02 + 2
+        arr[..., 2] *= 0.88
+    elif filter_name == "Desert Sand":
+        arr[..., 0] = arr[..., 0] * 1.10 + 9
+        arr[..., 1] = arr[..., 1] * 1.05 + 4
+        arr[..., 2] *= 0.84
+    elif filter_name == "Midnight Mono":
+        lum = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+        lum = np.clip((lum - 92) * 1.35 + 92, 0, 255)
+        arr = np.stack([lum * 0.92, lum * 0.98, lum * 1.10], axis=-1)
+
     filtered_img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
     if alpha_blend >= 0.995:
         return filtered_img
@@ -1486,6 +1598,45 @@ class DownloadWorker(QThread):
         self.finished.emit(True, str(MODELS_DIR))
 
 
+
+
+def preserve_detected_face_pixels(original: Image.Image, edited: Image.Image) -> Image.Image:
+    """Restore detected face regions from the source so generative edits cannot reshape them."""
+    try:
+        src = original.convert("RGBA")
+        out = edited.convert("RGBA").resize(src.size, Image.Resampling.LANCZOS)
+        src_rgb = np.asarray(src.convert("RGB"))
+        gray = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2GRAY)
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        if not Path(cascade_path).exists():
+            return out
+        detector = cv2.CascadeClassifier(cascade_path)
+        if detector.empty():
+            return out
+        faces = detector.detectMultiScale(
+            gray, scaleFactor=1.08, minNeighbors=5, minSize=(36, 36)
+        )
+        if len(faces) == 0:
+            return out
+
+        w, h = src.size
+        mask = np.zeros((h, w), dtype=np.uint8)
+        for (x, y, fw, fh) in faces:
+            cx, cy = x + fw // 2, y + int(fh * 0.52)
+            rx = max(1, int(fw * 0.68))
+            ry = max(1, int(fh * 0.82))
+            cv2.ellipse(mask, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
+        feather = max(5, (min(w, h) // 180) | 1)
+        mask = cv2.GaussianBlur(mask, (feather, feather), 0).astype(np.float32) / 255.0
+        src_arr = np.asarray(src, dtype=np.float32)
+        out_arr = np.asarray(out, dtype=np.float32)
+        alpha = mask[..., None]
+        blended = src_arr * alpha + out_arr * (1.0 - alpha)
+        return Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), "RGBA")
+    except Exception:
+        return edited.convert("RGBA")
+
+
 class EditWorker(QThread):
     progress = Signal(int, str, str)
     finished = Signal(str, str)
@@ -1503,6 +1654,7 @@ class EditWorker(QThread):
         cutout_rgba_path: str | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
         fill_transparent: bool = False,
+        face_lock: bool = True,
     ):
         super().__init__()
         self.image_path = image_path
@@ -1516,6 +1668,7 @@ class EditWorker(QThread):
         self.cutout_rgba_path = cutout_rgba_path
         self.crop_box = crop_box
         self.fill_transparent = fill_transparent
+        self.face_lock = bool(face_lock)
         self._proc = None
         self._cancelled = False
 
@@ -1629,7 +1782,7 @@ class EditWorker(QThread):
     def _build_backdrop_image(self, size: tuple[int, int], bg_spec: str) -> Image.Image:
         if bg_spec.startswith("image:") and is_safe_image_path(bg_spec[6:]):
             with Image.open(bg_spec[6:]) as bg_im:
-                return bg_im.convert("RGBA").resize(size, Image.Resampling.LANCZOS)
+                return ImageOps.fit(bg_im.convert("RGBA"), size, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
         if bg_spec == "grad_indigo":
             bg = Image.new("RGBA", size)
             draw = ImageDraw.Draw(bg)
@@ -1666,8 +1819,19 @@ class EditWorker(QThread):
             else:
                 cmd += ["-i", ref_img_path, "--strength", str(round(self.strength, 2))]
 
+        effective_prompt = self.prompt
+        if ref_img_path:
+            effective_prompt = (
+                f"{self.prompt}. "
+                "IDENTITY AND FACIAL STRUCTURE PRESERVATION: preserve the exact same person and identity "
+                "from the reference image. Do not alter facial geometry, face shape, jawline, cheekbones, "
+                "eyes, eyelids, eyebrows, nose, lips, mouth, ears, hairline, age, expression, skin texture, "
+                "or natural asymmetries. Keep the original face pixel-faithful and unchanged; edit only the "
+                "explicitly requested non-facial regions. Do not beautify, re-sculpt, re-age, or reinterpret "
+                "the subject. Maintain original body proportions and pose unless explicitly requested."
+            )
         cmd += [
-            "-p", self.prompt,
+            "-p", effective_prompt,
             "--cfg-scale", "1.0" if is_modern_dit else "5.0",
             "--sampling-method", "euler",
             "--steps", "4" if is_fast_distilled else "16",
@@ -1872,6 +2036,9 @@ class EditWorker(QThread):
 
         if out_size != edited.size:
             edited = edited.resize(out_size, Image.Resampling.LANCZOS)
+        if self.face_lock and self.image_path:
+            self.progress.emit(92, "Protecting Identity", "Restoring detected source-face pixels to preserve facial geometry...")
+            edited = preserve_detected_face_pixels(orig, edited)
         edited.save(out_path, "PNG")
         del orig, edited
         gc.collect()
@@ -2095,7 +2262,7 @@ class InteractiveViewport(QWidget):
         self.dock_crop_btn.setCheckable(True)
         self.dock_crop_btn.setCursor(Qt.PointingHandCursor)
         self.dock_crop_btn.setToolTip("Toggle interactive crop canvas (click again or press Enter to apply)")
-        self.dock_crop_btn.clicked.connect(self.cropToggledFromDock.emit)
+        self.dock_crop_btn.clicked.connect(lambda checked=False: self.cropToggledFromDock.emit(bool(checked)))
 
         size_crop_row.addWidget(self.dock_ar_combo, stretch=1)
         size_crop_row.addWidget(self.dock_crop_btn)
@@ -2334,6 +2501,9 @@ class InteractiveViewport(QWidget):
         self.dock_crop_btn.blockSignals(True)
         self.dock_crop_btn.setChecked(False)
         self.dock_crop_btn.blockSignals(False)
+        host = self.window()
+        if hasattr(host, "current_image"):
+            self.dock_ar_combo.setEnabled(not bool(host.current_image or host.edited_image))
         self.setCursor(Qt.ArrowCursor)
         self.update()
 
@@ -2413,8 +2583,8 @@ class InteractiveViewport(QWidget):
         rgba = np.zeros((h, w, 4), dtype=np.uint8)
         restore_px = self._scribble_mask > 200
         erase_px = self._scribble_mask < 55
-        rgba[restore_px] = [16, 185, 129, 135]
-        rgba[erase_px] = [244, 63, 94, 135]
+        rgba[restore_px] = [16, 185, 129, 112]
+        rgba[erase_px] = [244, 63, 94, 112]
         qimg = QImage(rgba.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
         self._mask_overlay_pix = QPixmap.fromImage(qimg)
 
@@ -2464,6 +2634,8 @@ class InteractiveViewport(QWidget):
         self.empty_overlay.setVisible(not has_any)
         self.hud.setVisible(has_any)
         self.dock_run_btn.setText("Apply Edit" if has_any else "Generate")
+        self.dock_crop_btn.setEnabled(has_any)
+        self.dock_ar_combo.setEnabled(not has_any or self.crop_active)
         self._position_overlays()
         self.update()
 
@@ -2819,6 +2991,118 @@ class InteractiveViewport(QWidget):
                 break
 
 
+
+
+class BackdropPreviewCanvas(QWidget):
+    """Drag-to-position preview for a custom backdrop. Scaling is uniform; never stretches."""
+    def __init__(self, image_path: str, output_size: tuple[int, int], parent=None):
+        super().__init__(parent)
+        self.source = Image.open(image_path).convert("RGBA")
+        self._pixmap = pil_rgba_to_qpixmap(self.source)
+        self.output_size = output_size
+        self.scale = 1.0
+        self.offset = QPointF(0, 0)
+        self._drag_origin = None
+        self._offset_origin = QPointF(0, 0)
+        self.setMinimumSize(560, 340)
+        self.setMouseTracking(True)
+
+    def _base_rect(self):
+        ow, oh = self.output_size
+        cw, ch = max(1, self.width()), max(1, self.height())
+        scale = max(cw / ow, ch / oh)
+        bw, bh = ow * scale, oh * scale
+        return QRectF((cw - bw) / 2, (ch - bh) / 2, bw, bh)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.fillRect(self.rect(), QColor("#111827"))
+        base = self._base_rect()
+        cx, cy = self.width() / 2, self.height() / 2
+        w, h = base.width() * self.scale, base.height() * self.scale
+        target = QRectF(cx - w / 2 + self.offset.x(), cy - h / 2 + self.offset.y(), w, h)
+        painter.setClipRect(self.rect())
+        painter.drawPixmap(target.toRect(), self._pixmap)
+        painter.setPen(QPen(QColor("#38bdf8"), 2))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(12, 24, "Drag to reposition • use Scale below to zoom the backdrop")
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_origin = event.position()
+            self._offset_origin = QPointF(self.offset)
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_origin is not None:
+            delta = event.position() - self._drag_origin
+            self.offset = self._offset_origin + delta
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_origin = None
+        self.setCursor(Qt.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+    def set_scale(self, value: int):
+        self.scale = max(0.5, min(3.0, value / 100.0))
+        self.update()
+
+    def render_image(self) -> Image.Image:
+        ow, oh = self.output_size
+        cw, ch = max(1, self.width()), max(1, self.height())
+        cover = max(ow / self.source.width, oh / self.source.height)
+        scale = cover * self.scale
+        nw = max(1, int(round(self.source.width * scale)))
+        nh = max(1, int(round(self.source.height * scale)))
+        resized = self.source.resize((nw, nh), Image.Resampling.LANCZOS)
+        out = Image.new("RGBA", (ow, oh), (18, 24, 38, 255))
+        # Convert preview-space offsets into output-canvas pixels.
+        px_per_out_x = cw / float(ow)
+        px_per_out_y = ch / float(oh)
+        left = int(round((ow - nw) / 2 - self.offset.x() / px_per_out_x))
+        top = int(round((oh - nh) / 2 - self.offset.y() / px_per_out_y))
+        out.alpha_composite(resized, (left, top))
+        return out
+
+
+class BackdropPositionDialog(QDialog):
+    def __init__(self, image_path: str, output_size: tuple[int, int], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Position Custom Backdrop")
+        self.setModal(True)
+        self.resize(720, 500)
+        layout = QVBoxLayout(self)
+        self.canvas = BackdropPreviewCanvas(image_path, output_size, self)
+        layout.addWidget(self.canvas, stretch=1)
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(QLabel("Backdrop Scale"))
+        self.scale_slider = QSlider(Qt.Horizontal)
+        self.scale_slider.setRange(50, 300)
+        self.scale_slider.setValue(100)
+        self.scale_slider.valueChanged.connect(self.canvas.set_scale)
+        scale_row.addWidget(self.scale_slider, stretch=1)
+        layout.addLayout(scale_row)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Apply)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def result_image(self) -> Image.Image:
+        return self.canvas.render_image()
+
+
 class ImikeepWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -2940,6 +3224,8 @@ class ImikeepWindow(QMainWindow):
         if saved_ar in ASPECT_RATIOS:
             self.viewport.dock_ar_combo.setCurrentText(saved_ar)
         self.viewport.dock_ar_combo.currentTextChanged.connect(self._on_output_size_changed)
+        self.viewport.dock_ar_combo.setEnabled(True)
+        self.viewport.dock_crop_btn.setEnabled(False)
 
         self.viewport.hud_undo.clicked.connect(self.undo_edit)
         self.viewport.hud_redo.clicked.connect(self.redo_edit)
@@ -3114,6 +3400,12 @@ class ImikeepWindow(QMainWindow):
         self.strength_slider.setValue(55)
         self.strength_slider.valueChanged.connect(self._on_strength_changed)
         lay.addWidget(self.strength_slider)
+
+        self.face_lock_cb = QCheckBox("Lock facial features (recommended)")
+        self.face_lock_cb.setChecked(bool(_CFG.get("face_lock", True)))
+        self.face_lock_cb.setToolTip("Preserve detected face pixels after AI edits to prevent facial reshaping.")
+        self.face_lock_cb.toggled.connect(lambda checked: save_config({"face_lock": bool(checked)}))
+        lay.addWidget(self.face_lock_cb)
 
         self.quick_hdr = QLabel("1-Click Local Studio Tools")
         self.quick_hdr.setFont(QFont("Segoe UI", 11, QFont.Bold))
@@ -3352,15 +3644,17 @@ class ImikeepWindow(QMainWindow):
         self.brush_restore_btn.setCheckable(True)
         self.brush_erase_btn = QPushButton("Smart Remove")
         self.brush_erase_btn.setCheckable(True)
-        self.brush_off_btn = QPushButton("Pan / Off")
+        self.brush_off_btn = QPushButton("Clear Mode")
+        self.brush_off_btn.setVisible(False)
         self.brush_off_btn.setCheckable(True)
-        self.brush_off_btn.setChecked(True)
+        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
 
         self.brush_mode_group = QButtonGroup(self)
-        self.brush_mode_group.setExclusive(True)
-        for b, mode in ((self.brush_restore_btn, "restore"), (self.brush_erase_btn, "erase"), (self.brush_off_btn, "off")):
+        self.brush_mode_group.setExclusive(False)
+        for b, mode in ((self.brush_restore_btn, "restore"), (self.brush_erase_btn, "erase")):
+            b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _c=False, m=mode: self._set_mask_brush_mode(m))
+            b.clicked.connect(lambda checked=False, m=mode: self._set_mask_brush_mode(m if checked else "off"))
             self.brush_mode_group.addButton(b)
             brush_btn_row.addWidget(b)
         bb_lay.addLayout(brush_btn_row)
@@ -3581,7 +3875,7 @@ class ImikeepWindow(QMainWindow):
         save_config({"active_tab": int(idx)})
         if idx != 3:
             if self.viewport.brush_mode != "off":
-                self.brush_off_btn.setChecked(True)
+                self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
                 self.viewport.set_brush_mode("off")
             if self.viewport.crop_active:
                 self.viewport.cancel_crop_mode()
@@ -3799,6 +4093,7 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Open a photo first to crop")
             return
         if checked:
+            self.viewport.dock_ar_combo.setEnabled(True)
             ratio_map = {
                 "1:1 (512x512)": 1.0,
                 "4:5 (512x640)": 4.0 / 5.0,
@@ -3806,13 +4101,14 @@ class ImikeepWindow(QMainWindow):
                 "16:9 (768x448)": 16.0 / 9.0,
             }
             chosen_ar = ratio_map.get(self.viewport.dock_ar_combo.currentText())
-            self.brush_off_btn.setChecked(True)
+            self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
             self.viewport.set_brush_mode("off")
             self.viewport.start_crop_mode(chosen_ar)
             self.toast.show_message("Adjust crop box, then click Crop again or press Enter to apply")
         else:
             if self.viewport.crop_active:
                 self._commit_crop_canvas()
+            self.viewport.dock_ar_combo.setEnabled(False)
 
     def _on_global_enter(self):
         if self.viewport.crop_active:
@@ -3824,9 +4120,10 @@ class ImikeepWindow(QMainWindow):
         if not active:
             self.toast.show_message("Open a photo first to crop or expand canvas")
             return
-        self.brush_off_btn.setChecked(True)
+        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
         self.viewport.set_brush_mode("off")
         self.viewport.start_crop_mode(aspect_ratio)
+        self.viewport.dock_ar_combo.setEnabled(True)
         self.toast.show_message(f"Crop frame active ({label}) - drag corners or move box")
 
     def _expand_canvas_step(self):
@@ -3839,12 +4136,13 @@ class ImikeepWindow(QMainWindow):
 
     def _cancel_crop_canvas(self):
         self.viewport.cancel_crop_mode()
+        self.viewport.dock_ar_combo.setEnabled(not bool(self.current_image or self.edited_image))
         self.toast.show_message("Exited crop mode")
 
     def _commit_crop_canvas(self):
         active = self.edited_image or self.current_image
         if not active or not self.viewport.crop_active:
-            self.toast.show_message("Select a crop ratio first")
+            self.toast.show_message("Activate Crop and adjust the crop frame first")
             return
         crop_box = self.viewport.get_crop_pixel_box()
         if not crop_box:
@@ -3890,14 +4188,22 @@ class ImikeepWindow(QMainWindow):
     # --- SMART OBJECT BRUSH HANDLERS ---
     def _set_mask_brush_mode(self, mode: str):
         if mode != "off" and not (self.edited_image or self.current_image):
-            self.brush_off_btn.setChecked(True)
+            self.brush_restore_btn.setChecked(False)
+            self.brush_erase_btn.setChecked(False)
+            self.viewport.set_brush_mode("off")
             self.toast.show_message("Open a photo first to use Smart Brush")
             return
+        self.brush_restore_btn.blockSignals(True)
+        self.brush_erase_btn.blockSignals(True)
+        self.brush_restore_btn.setChecked(mode == "restore")
+        self.brush_erase_btn.setChecked(mode == "erase")
+        self.brush_restore_btn.blockSignals(False)
+        self.brush_erase_btn.blockSignals(False)
         self.viewport.set_brush_mode(mode, self.brush_size_slider.value())
         if mode == "restore":
-            self.toast.show_message("Brush on an object to auto-detect and keep it")
+            self.toast.show_message("Paint over the subject/object to keep it (green mask)")
         elif mode == "erase":
-            self.toast.show_message("Brush on any object/background to auto-detect and remove it")
+            self.toast.show_message("Paint over the object/background to remove it (red mask)")
 
     def _on_brush_size_changed(self, val: int):
         self.brush_size_lbl.setText(f"Brush Size: {val}px")
@@ -3914,7 +4220,7 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Open a photo first")
             return
         scribble = self.viewport.get_scribble_mask()
-        self.brush_off_btn.setChecked(True)
+        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
         self.viewport.set_brush_mode("off")
         self._start_worker(source_path=src, quick_tool="remove_bg", scribble_mask=scribble)
 
@@ -4039,8 +4345,24 @@ class ImikeepWindow(QMainWindow):
 
     def _pick_custom_backdrop(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose Custom Backdrop Image", "", "Images (*.png *.jpg *.jpeg *.webp)")
-        if path and is_safe_image_path(path):
-            self.run_quick_tool("replace_bg", f"image:{path}")
+        if not path or not is_safe_image_path(path):
+            return
+        active = self.subject_source_image or self.edited_image or self.current_image
+        if not active:
+            self.toast.show_message("Open a photo first to position a custom backdrop")
+            return
+        try:
+            with Image.open(active) as foreground:
+                output_size = foreground.size
+            dialog = BackdropPositionDialog(path, output_size, self)
+            if dialog.exec() != QDialog.Accepted:
+                return
+            SESSION_DIR.mkdir(parents=True, exist_ok=True)
+            positioned_path = str((SESSION_DIR / f"backdrop_positioned_{int(time.time() * 1000)}.png").resolve())
+            dialog.result_image().save(positioned_path, "PNG")
+            self.run_quick_tool("replace_bg", f"image:{positioned_path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Backdrop Error", f"Could not prepare the backdrop: {exc}")
 
     # --- SINGLE-MODEL DOWNLOAD & STORAGE MANAGEMENT ---
     def change_models_folder(self):
@@ -4175,6 +4497,8 @@ class ImikeepWindow(QMainWindow):
         self._reset_tone_sliders(silent=True)
         self._update_history_buttons()
         self.viewport.set_images(self.current_image, None)
+        self.viewport.dock_crop_btn.setEnabled(True)
+        self.viewport.dock_ar_combo.setEnabled(False)
         self._refresh_filter_previews()
         self._update_resolution_footer(path)
         self.on_progress(0, "Ready", f"Loaded: {os.path.basename(path)}")
@@ -4193,7 +4517,7 @@ class ImikeepWindow(QMainWindow):
         self.cutout_rgba_path = None
         self.history.clear()
         self.history_idx = -1
-        self.brush_off_btn.setChecked(True)
+        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
         self.viewport.set_brush_mode("off")
         self.viewport.clear_scribble_mask()
         self.viewport.cancel_crop_mode()
@@ -4202,6 +4526,8 @@ class ImikeepWindow(QMainWindow):
         self.viewport.hud_split.setChecked(False)
         self.viewport.set_split_mode(False)
         self.viewport.set_images(None, None)
+        self.viewport.dock_crop_btn.setEnabled(False)
+        self.viewport.dock_ar_combo.setEnabled(True)
         self._refresh_filter_previews()
         self._update_resolution_footer(None)
         self.on_progress(0, "Idle", "Canvas cleared. Ready for Text-to-Image or a new photo.")
@@ -4294,6 +4620,9 @@ class ImikeepWindow(QMainWindow):
         )
 
     def run_edit(self):
+        if self.viewport.crop_active:
+            self._commit_crop_canvas()
+            return
         if self._is_busy:
             self.toast.show_message("Please wait for the current AI task to finish")
             return
@@ -4319,7 +4648,8 @@ class ImikeepWindow(QMainWindow):
         if self._is_busy:
             return
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
-        target_size = ASPECT_RATIOS[self.viewport.dock_ar_combo.currentText()]
+        has_source_image = bool(source_path)
+        target_size = ASPECT_RATIOS[self.viewport.dock_ar_combo.currentText()] if not has_source_image else None
         init_phase = f"Running {quick_tool.replace('_', ' ').title()}" if quick_tool else "Starting AI Engine"
         self._set_busy_state(True, init_phase, "Initializing local worker...")
 
@@ -4335,6 +4665,7 @@ class ImikeepWindow(QMainWindow):
             cutout_rgba_path=cutout_rgba_path,
             crop_box=crop_box,
             fill_transparent=fill_transparent,
+            face_lock=self.face_lock_cb.isChecked(),
         )
         self.worker = w
         self._retired_workers.append(w)
