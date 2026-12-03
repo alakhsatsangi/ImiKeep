@@ -10,6 +10,7 @@ import shutil
 import logging
 import subprocess
 import random
+import threading
 from pathlib import Path
 
 os.environ["HF_HUB_VERBOSITY"] = "error"
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QComboBox, QCheckBox, QSlider,
     QFileDialog, QProgressBar, QFrame, QMessageBox, QSizePolicy,
     QGraphicsOpacityEffect, QStackedWidget, QButtonGroup,
-    QScrollArea, QPlainTextEdit, QGridLayout, QToolButton
+    QScrollArea, QPlainTextEdit, QGridLayout, QToolButton, QListWidget, QListWidgetItem
 )
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -702,16 +703,238 @@ def is_model_installed(model_info: dict) -> bool:
     return ok
 
 
-def _refine_alpha_edges(img_bgr: np.ndarray, alpha_u8: np.ndarray) -> np.ndarray:
-    h, w = img_bgr.shape[:2]
-    blurred_alpha = cv2.GaussianBlur(alpha_u8, (5, 5), 0)
-    sure_fg = (alpha_u8 > 210).astype(np.uint8) * 255
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    sure_fg = cv2.morphologyEx(sure_fg, cv2.MORPH_CLOSE, kernel)
-    combined = np.maximum(blurred_alpha, sure_fg)
-    refined = cv2.bilateralFilter(combined, d=7, sigmaColor=35, sigmaSpace=7)
-    refined = np.where(refined > 225, 255, np.where(refined < 22, 0, refined)).astype(np.uint8)
-    return cv2.resize(refined, (w, h), interpolation=cv2.INTER_LINEAR)
+def _resolve_model_path(relative_subpath: str) -> str:
+    """Resolve model paths reliably relative to app_3.py first, then CWD."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidate = os.path.join(base_dir, relative_subpath)
+    if os.path.isfile(candidate):
+        return candidate
+    cwd_candidate = os.path.abspath(relative_subpath)
+    if os.path.isfile(cwd_candidate):
+        return cwd_candidate
+    return candidate
+
+
+def _guided_alpha_refine(rgb_np: np.ndarray, alpha_f32: np.ndarray, radius: int = 4, eps: float = 1e-3) -> np.ndarray:
+    """Edge-preserving guided filter using grayscale luminance to sharpen 320x320 upsampled mattes."""
+    guide = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    p = np.clip(alpha_f32.astype(np.float32), 0.0, 1.0)
+    ksize = (2 * radius + 1, 2 * radius + 1)
+
+    mean_I = cv2.boxFilter(guide, cv2.CV_32F, ksize)
+    mean_p = cv2.boxFilter(p, cv2.CV_32F, ksize)
+    mean_Ip = cv2.boxFilter(guide * p, cv2.CV_32F, ksize)
+    cov_Ip = mean_Ip - mean_I * mean_p
+
+    mean_II = cv2.boxFilter(guide * guide, cv2.CV_32F, ksize)
+    var_I = mean_II - mean_I * mean_I
+
+    a = cov_Ip / (var_I + eps)
+    b = mean_p - a * mean_I
+
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, ksize)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, ksize)
+    refined = mean_a * guide + mean_b
+    return np.clip(refined, 0.0, 1.0)
+
+
+def _decontaminate_foreground_colors(rgb_np: np.ndarray, alpha_f32: np.ndarray) -> np.ndarray:
+    """
+    Eliminate background color halo bleed on semi-transparent boundary pixels
+    by propagating nearby high-confidence foreground colors outward into the transition band.
+    """
+    fg_sure = (alpha_f32 >= 0.88).astype(np.uint8)
+    edge_band = (alpha_f32 > 0.02) & (alpha_f32 < 0.88)
+    if not np.any(fg_sure) or not np.any(edge_band):
+        return rgb_np
+
+    fg_only = rgb_np.copy()
+    fg_only[fg_sure == 0] = 0
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    dilated_rgb = cv2.dilate(fg_only, kernel, iterations=2)
+    dilated_mask = cv2.dilate(fg_sure, kernel, iterations=2)
+
+    valid_fill = edge_band & (dilated_mask > 0)
+    out_rgb = rgb_np.copy()
+    blend_weight = np.clip((0.88 - alpha_f32[valid_fill]) / 0.88, 0.0, 0.85)[:, None]
+    out_rgb[valid_fill] = np.clip(
+        rgb_np[valid_fill].astype(np.float32) * (1.0 - blend_weight)
+        + dilated_rgb[valid_fill].astype(np.float32) * blend_weight,
+        0,
+        255,
+    ).astype(np.uint8)
+    return out_rgb
+
+
+class U2NetPOnnxSegmenter:
+    """Thread-safe singleton wrapper around OpenCV DNN for models/u2netp.onnx."""
+
+    INPUT_SIZE = (320, 320)
+    MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+    def __init__(self, model_rel_path: str = os.path.join("models", "u2netp.onnx")):
+        self.model_path = _resolve_model_path(model_rel_path)
+        self._net = None
+        self._lock = threading.Lock()
+        self._load_error: str | None = None
+
+    def is_available(self) -> bool:
+        return os.path.isfile(self.model_path) and self._load_error is None
+
+    def _ensure_loaded(self):
+        if self._net is not None:
+            return self._net
+        with self._lock:
+            if self._net is not None:
+                return self._net
+            if not os.path.isfile(self.model_path):
+                self._load_error = f"Model not found: {self.model_path}"
+                raise FileNotFoundError(self._load_error)
+            net = cv2.dnn.readNetFromONNX(self.model_path)
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            self._net = net
+            return self._net
+
+    def predict_alpha(self, rgb_np: np.ndarray) -> np.ndarray:
+        """
+        Run U2-NetP ONNX forward pass and return a refined float32 alpha matte in [0.0, 1.0]
+        matching the input image's (H, W).
+        """
+        orig_h, orig_w = rgb_np.shape[:2]
+        net = self._ensure_loaded()
+
+        # 1. Resize to 320x320 & normalize using U2-Net ImageNet statistics
+        resized = cv2.resize(rgb_np, self.INPUT_SIZE, interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        max_val = float(resized.max())
+        if max_val > 1e-6:
+            resized /= max_val
+        normalized = (resized - self.MEAN) / self.STD
+
+        # 2. Convert HWC -> NCHW (1, 3, 320, 320) contiguous float32 blob
+        blob = np.ascontiguousarray(normalized.transpose(2, 0, 1)[None, :, :, :], dtype=np.float32)
+
+        # 3. Thread-safe OpenCV DNN inference -> Output 0 (d0 fused saliency map)
+        with self._lock:
+            net.setInput(blob)
+            out_names = net.getUnconnectedOutLayersNames()
+            if out_names:
+                pred = net.forward(out_names[0])
+            else:
+                pred = net.forward()
+
+        saliency = np.squeeze(pred).astype(np.float32)
+        if saliency.ndim == 3:
+            saliency = saliency[0]
+
+        s_min, s_max = float(saliency.min()), float(saliency.max())
+        if s_max - s_min > 1e-8:
+            saliency = (saliency - s_min) / (s_max - s_min)
+        else:
+            saliency = np.zeros(self.INPUT_SIZE, dtype=np.float32)
+
+        # 4. Upsample smoothly back to native resolution & align matte edges to image gradients
+        alpha_up = cv2.resize(saliency, (orig_w, orig_h), interpolation=cv2.INTER_CUBIC)
+        alpha_up = np.clip(alpha_up, 0.0, 1.0)
+
+        radius = max(3, min(8, int(round(min(orig_h, orig_w) / 220.0))))
+        alpha_refined = _guided_alpha_refine(rgb_np, alpha_up, radius=radius, eps=8e-4)
+
+        alpha_refined = np.clip((alpha_refined - 0.06) / 0.88, 0.0, 1.0)
+        return alpha_refined.astype(np.float32)
+
+
+class SegmentationEngine:
+    """
+    Modular background segmentation facade.
+    Primary backend: U2-NetP ONNX (models/u2netp.onnx).
+    Fallback backend: GrabCut (only if ONNX model file is missing).
+    """
+
+    def __init__(self):
+        self.u2netp = U2NetPOnnxSegmenter()
+        self.last_backend_used = "uninitialized"
+
+    def segment_rgba(
+        self,
+        image_input: str | os.PathLike | Image.Image | np.ndarray,
+        scribble_mask: np.ndarray | None = None,
+        decontaminate_edges: bool = True,
+    ) -> tuple[Image.Image, Image.Image]:
+        if isinstance(image_input, (str, os.PathLike)):
+            with Image.open(image_input) as opened:
+                rgb_img = opened.convert("RGB")
+        elif isinstance(image_input, np.ndarray):
+            rgb_img = Image.fromarray(image_input).convert("RGB")
+        else:
+            rgb_img = image_input.convert("RGB")
+
+        rgb_np = np.asarray(rgb_img, dtype=np.uint8)
+        h, w = rgb_np.shape[:2]
+
+        alpha_f32: np.ndarray | None = None
+
+        # Primary: U2-NetP ONNX
+        if self.u2netp.is_available():
+            try:
+                alpha_f32 = self.u2netp.predict_alpha(rgb_np)
+                self.last_backend_used = "u2netp_onnx"
+            except Exception as exc:
+                self.u2netp._load_error = str(exc)
+                alpha_f32 = None
+
+        # Secondary fallback: GrabCut (only when models/u2netp.onnx is absent)
+        if alpha_f32 is None:
+            self.last_backend_used = "grabcut_fallback"
+            gc_mask = np.full((h, w), cv2.GC_PR_BGD, dtype=np.uint8)
+            margin_y, margin_x = max(8, h // 10), max(8, w // 10)
+            gc_mask[margin_y : h - margin_y, margin_x : w - margin_x] = cv2.GC_PR_FGD
+            cy, cx = h // 2, w // 2
+            gc_mask[max(0, cy - h // 6) : min(h, cy + h // 6), max(0, cx - w // 6) : min(w, cx + w // 6)] = cv2.GC_FGD
+
+            if scribble_mask is not None:
+                sm = cv2.resize(scribble_mask, (w, h), interpolation=cv2.INTER_NEAREST) if scribble_mask.shape[:2] != (h, w) else scribble_mask
+                gc_mask[(sm > 200) | (sm == 1)] = cv2.GC_FGD
+                gc_mask[(sm < 55) | (sm == 2)] = cv2.GC_BGD
+
+            bgd_model = np.zeros((1, 65), np.float64)
+            fgd_model = np.zeros((1, 65), np.float64)
+            bgr_np = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
+            cv2.grabCut(bgr_np, gc_mask, None, bgd_model, fgd_model, 4, cv2.GC_INIT_WITH_MASK)
+            raw_fg = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 1.0, 0.0).astype(np.float32)
+            alpha_f32 = _guided_alpha_refine(rgb_np, raw_fg, radius=4, eps=1e-3)
+
+        # Apply object-aware Smart Keep (>200) / Smart Remove (<55) brush strokes
+        if scribble_mask is not None:
+            work_max = 384
+            scale = min(work_max / float(max(h, w)), 1.0)
+            sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
+            small_bgr = cv2.cvtColor(cv2.resize(rgb_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
+            small_sm = cv2.resize(scribble_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
+            keep_small, erase_small = _grow_connected_brush_regions(small_bgr, small_sm)
+
+            keep_mask = cv2.resize(keep_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+            erase_mask = cv2.resize(erase_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+
+            if np.any(keep_mask > 0.05):
+                keep_soft = cv2.GaussianBlur(keep_mask, (0, 0), 1.5)
+                alpha_f32 = np.maximum(alpha_f32, keep_soft)
+            if np.any(erase_mask > 0.05):
+                erase_soft = cv2.GaussianBlur(erase_mask, (0, 0), 1.5)
+                alpha_f32 = alpha_f32 * (1.0 - erase_soft)
+
+        alpha_f32 = np.clip(alpha_f32, 0.0, 1.0)
+        clean_rgb = _decontaminate_foreground_colors(rgb_np, alpha_f32) if decontaminate_edges else rgb_np
+        alpha_u8 = np.rint(alpha_f32 * 255.0).astype(np.uint8)
+
+        rgba_np = np.dstack([clean_rgb, alpha_u8])
+        return Image.fromarray(rgba_np, mode="RGBA"), Image.fromarray(alpha_u8, mode="L")
+
+
+# Global singleton segmentation engine reused across all worker calls
+SEGMENTATION_ENGINE = SegmentationEngine()
 
 
 def _grow_connected_brush_regions(small_bgr: np.ndarray, small_scribble: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -757,116 +980,15 @@ def _grow_connected_brush_regions(small_bgr: np.ndarray, small_scribble: np.ndar
     return keep_expanded, erase_expanded
 
 
-def extract_accurate_subject_alpha(image_path: str, user_scribble_mask: np.ndarray | None = None) -> Image.Image:
-    img_bgr = cv2.imread(image_path)
-    if img_bgr is None:
-        with Image.open(image_path) as im:
-            img_bgr = cv2.cvtColor(np.asarray(im.convert("RGB")), cv2.COLOR_RGB2BGR)
-    h, w = img_bgr.shape[:2]
-    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-
-    if user_scribble_mask is None:
-        try:
-            import mediapipe as mp
-            if hasattr(mp, "solutions") and hasattr(mp.solutions, "selfie_segmentation"):
-                with mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=1) as seg:
-                    res = seg.process(img_rgb)
-                    if res.segmentation_mask is not None:
-                        alpha = np.clip(res.segmentation_mask * 255.0, 0, 255).astype(np.uint8)
-                        alpha = _refine_alpha_edges(img_bgr, alpha)
-                        return Image.fromarray(alpha, mode="L")
-        except Exception:
-            pass
-
-    scale = min(1.0, 560.0 / max(w, h))
-    sw, sh = max(32, int(w * scale)), max(32, int(h * scale))
-    small_bgr = cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-
-    gc_mask = np.full((sh, sw), cv2.GC_PR_BGD, dtype=np.uint8)
-    border_x = max(4, int(sw * 0.04))
-    border_y = max(4, int(sh * 0.04))
-    gc_mask[:border_y, :] = cv2.GC_BGD
-    gc_mask[:, :border_x] = cv2.GC_BGD
-    gc_mask[:, sw - border_x:] = cv2.GC_BGD
-
-    gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-    faces = []
-    try:
-        if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
-            xml_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-            if Path(xml_path).exists():
-                cascade = cv2.CascadeClassifier(xml_path)
-                if not cascade.empty():
-                    faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40))
-    except Exception:
-        faces = []
-
-    if len(faces) > 0:
-        for (fx, fy, fw, fh) in faces:
-            cx, cy = fx + fw // 2, fy + fh // 2
-            cv2.ellipse(gc_mask, (cx, cy), (int(fw * 1.05), int(fh * 1.25)), 0, 0, 360, cv2.GC_PR_FGD, -1)
-            cv2.ellipse(gc_mask, (cx, min(sh - 1, cy + int(fh * 2.2))), (int(fw * 2.3), int(fh * 2.4)), 0, 0, 360, cv2.GC_PR_FGD, -1)
-            cv2.ellipse(gc_mask, (cx, cy), (int(fw * 0.48), int(fh * 0.58)), 0, 0, 360, cv2.GC_FGD, -1)
-            cv2.ellipse(gc_mask, (cx, min(sh - 1, cy + int(fh * 1.35))), (int(fw * 0.85), int(fh * 0.75)), 0, 0, 360, cv2.GC_FGD, -1)
-    else:
-        cv2.ellipse(gc_mask, (sw // 2, int(sh * 0.54)), (int(sw * 0.36), int(sh * 0.44)), 0, 0, 360, cv2.GC_PR_FGD, -1)
-        cv2.ellipse(gc_mask, (sw // 2, int(sh * 0.52)), (int(sw * 0.16), int(sh * 0.24)), 0, 0, 360, cv2.GC_FGD, -1)
-
-    small_scribble = None
-    keep_expanded = None
-    erase_expanded = None
-    if user_scribble_mask is not None:
-        small_scribble = cv2.resize(user_scribble_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
-        keep_expanded, erase_expanded = _grow_connected_brush_regions(small_bgr, small_scribble)
-
-        has_keep = np.any(small_scribble > 200)
-        has_erase = np.any(small_scribble < 55)
-        if has_erase and not has_keep:
-            gc_mask[:, :] = cv2.GC_PR_FGD
-            gc_mask[erase_expanded > 0] = cv2.GC_PR_BGD
-            gc_mask[small_scribble < 55] = cv2.GC_BGD
-        else:
-            gc_mask[keep_expanded > 0] = cv2.GC_PR_FGD
-            gc_mask[erase_expanded > 0] = cv2.GC_PR_BGD
-            gc_mask[small_scribble > 200] = cv2.GC_FGD
-            gc_mask[small_scribble < 55] = cv2.GC_BGD
-
-    bgd_model = np.zeros((1, 65), np.float64)
-    fgd_model = np.zeros((1, 65), np.float64)
-    try:
-        cv2.grabCut(small_bgr, gc_mask, None, bgd_model, fgd_model, 7, cv2.GC_INIT_WITH_MASK)
-        fg_binary = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
-    except Exception:
-        fg_binary = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
-
-    if small_scribble is not None:
-        if keep_expanded is not None:
-            fg_binary[keep_expanded > 0] = 255
-        if erase_expanded is not None:
-            fg_binary[erase_expanded > 0] = 0
-        fg_binary[small_scribble > 200] = 255
-        fg_binary[small_scribble < 55] = 0
-    else:
-        contours, _ = cv2.findContours(fg_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        filled = np.zeros_like(fg_binary)
-        if contours:
-            max_area = max(cv2.contourArea(c) for c in contours)
-            for c in contours:
-                if cv2.contourArea(c) >= max_area * 0.08:
-                    cv2.drawContours(filled, [c], -1, 255, thickness=cv2.FILLED)
-            fg_binary = filled
-
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    fg_binary = cv2.morphologyEx(fg_binary, cv2.MORPH_CLOSE, kernel)
-    alpha_full = cv2.resize(fg_binary, (w, h), interpolation=cv2.INTER_LINEAR)
-    alpha_full = _refine_alpha_edges(img_bgr, alpha_full)
-
-    if user_scribble_mask is not None:
-        alpha_full[user_scribble_mask > 200] = 255
-        alpha_full[user_scribble_mask < 55] = 0
-
-    return Image.fromarray(alpha_full, mode="L")
-
+def extract_accurate_subject_alpha(
+    image_input: str | os.PathLike | Image.Image | np.ndarray,
+    scribble_mask: np.ndarray | None = None,
+) -> Image.Image:
+    """Unified entry point used by EditWorker; returns PIL 'L' subject alpha mask."""
+    _rgba_img, alpha_pil = SEGMENTATION_ENGINE.segment_rgba(
+        image_input, scribble_mask=scribble_mask, decontaminate_edges=True
+    )
+    return alpha_pil
 
 def apply_portrait_lens_blur(orig_rgba: Image.Image, subject_alpha: Image.Image) -> Image.Image:
     """
@@ -944,34 +1066,51 @@ def upscale_2x_super_detail(orig_rgba: Image.Image) -> Image.Image:
 
 
 def expand_transparent_canvas(img: Image.Image, crop_box: tuple[int, int, int, int], fill_transparent: bool) -> Image.Image:
+    """Expand/crop while preserving source pixels; use edge continuation for transparent margins.
+
+    This is a deterministic local content-aware fallback, not diffusion outpainting. It avoids
+    the previous large blurred patch. For genuinely semantic scene continuation a dedicated
+    inpainting diffusion model is required.
+    """
     left, top, right, bottom = crop_box
-    new_w = max(16, right - left)
-    new_h = max(16, bottom - top)
-
-    src_rgba = img.convert("RGBA")
+    new_w, new_h = max(16, right - left), max(16, bottom - top)
+    src = img.convert("RGBA")
     canvas = Image.new("RGBA", (new_w, new_h), (0, 0, 0, 0))
-    canvas.paste(src_rgba, (-left, -top))
-
+    canvas.alpha_composite(src, (-left, -top))
     if not fill_transparent:
         return canvas
 
-    alpha_np = np.asarray(canvas.split()[3], dtype=np.uint8)
-    hole_mask = (alpha_np < 250).astype(np.uint8) * 255
-    if not np.any(hole_mask):
+    rgba = np.asarray(canvas, dtype=np.uint8).copy()
+    alpha = rgba[..., 3]
+    hole = (alpha < 250).astype(np.uint8)
+    if not np.any(hole):
         return canvas
+    rgb = rgba[..., :3]
+    # Mirror-pad the original image into the new canvas. Reflection preserves local
+    # edge texture and gradients much better than a blurred solid patch.
+    source_rgb = np.asarray(src.convert("RGB"), dtype=np.uint8)
+    h0, w0 = source_rgb.shape[:2]
+    y_coords = np.arange(new_h, dtype=np.int32) + int(top)
+    x_coords = np.arange(new_w, dtype=np.int32) + int(left)
+    y_reflect = np.where(y_coords < 0, -y_coords - 1,
+                         np.where(y_coords >= h0, 2 * h0 - y_coords - 1, y_coords))
+    x_reflect = np.where(x_coords < 0, -x_coords - 1,
+                         np.where(x_coords >= w0, 2 * w0 - x_coords - 1, x_coords))
+    y_reflect = np.clip(y_reflect, 0, h0 - 1)
+    x_reflect = np.clip(x_reflect, 0, w0 - 1)
+    reflected = source_rgb[y_reflect[:, None], x_reflect[None, :]]
+    rgb[hole > 0] = reflected[hole > 0]
 
-    rgb_np = np.asarray(canvas.convert("RGB"), dtype=np.uint8)
-    valid_mask = (alpha_np >= 250).astype(np.uint8)
-
-    inpainted = cv2.inpaint(rgb_np, hole_mask, inpaintRadius=14, flags=cv2.INPAINT_TELEA)
-
-    dist = cv2.distanceTransform(hole_mask, cv2.DIST_L2, 5)
-    soft_inpaint = cv2.GaussianBlur(inpainted, (21, 21), 0)
-    blend_w = np.clip((dist - 12.0) / 48.0, 0.0, 0.72)[..., None].astype(np.float32)
-    blended = (inpainted.astype(np.float32) * (1.0 - blend_w) + soft_inpaint.astype(np.float32) * blend_w).astype(np.uint8)
-
-    final_rgb = np.where(valid_mask[..., None] > 0, rgb_np, blended)
-    return Image.fromarray(final_rgb, mode="RGB").convert("RGBA")
+    # Smooth the join with a narrow distance-based transition; keep original pixels exact.
+    valid = (alpha >= 250).astype(np.uint8)
+    dist = cv2.distanceTransform(hole, cv2.DIST_L2, 5)
+    blend = np.clip(dist / 28.0, 0.0, 1.0)[..., None]
+    extended = cv2.GaussianBlur(rgb, (0, 0), 1.2)
+    rgb = np.where(valid[..., None] > 0, np.asarray(canvas.convert("RGB")),
+                   (rgb.astype(np.float32) * (1.0 - blend) + extended.astype(np.float32) * blend).clip(0,255).astype(np.uint8))
+    out = np.dstack([rgb, np.full((new_h, new_w), 255, dtype=np.uint8)])
+    # Original source area remains untouched.
+    return Image.fromarray(out, "RGBA")
 
 
 def apply_color_filter(rgb: Image.Image, filter_name: str, intensity: float = 1.0) -> Image.Image:
@@ -1601,37 +1740,61 @@ class DownloadWorker(QThread):
 
 
 def preserve_detected_face_pixels(original: Image.Image, edited: Image.Image) -> Image.Image:
-    """Restore detected face regions from the source so generative edits cannot reshape them."""
+    """Restore source face pixels using a facial oval, with feathering only at its boundary.
+
+    MediaPipe Face Mesh is preferred because a Haar rectangle can miss the eyes/temples.
+    If Face Mesh is unavailable, use a deliberately generous frontal-face ellipse.
+    """
     try:
         src = original.convert("RGBA")
         out = edited.convert("RGBA").resize(src.size, Image.Resampling.LANCZOS)
+        w, h = src.size
         src_rgb = np.asarray(src.convert("RGB"))
-        gray = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2GRAY)
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        if not Path(cascade_path).exists():
-            return out
-        detector = cv2.CascadeClassifier(cascade_path)
-        if detector.empty():
-            return out
-        faces = detector.detectMultiScale(
-            gray, scaleFactor=1.08, minNeighbors=5, minSize=(36, 36)
-        )
-        if len(faces) == 0:
+        mask = np.zeros((h, w), dtype=np.uint8)
+        detected = False
+        try:
+            import mediapipe as mp
+            if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+                with mp.solutions.face_mesh.FaceMesh(
+                    static_image_mode=True, max_num_faces=8, refine_landmarks=True,
+                    min_detection_confidence=0.45
+                ) as mesh:
+                    result = mesh.process(src_rgb)
+                if result.multi_face_landmarks:
+                    # Face oval contour indices from the canonical MediaPipe face mesh.
+                    oval = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361,
+                            288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149,
+                            150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103,
+                            67, 109]
+                    for face in result.multi_face_landmarks:
+                        pts = np.array([[int(face.landmark[i].x * w), int(face.landmark[i].y * h)] for i in oval], dtype=np.int32)
+                        cv2.fillPoly(mask, [pts], 255)
+                    detected = bool(np.any(mask))
+        except Exception:
+            detected = False
+
+        if not detected:
+            gray = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2GRAY)
+            cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+            detector = cv2.CascadeClassifier(cascade_path)
+            if not detector.empty():
+                faces = detector.detectMultiScale(gray, scaleFactor=1.06, minNeighbors=4, minSize=(32, 32))
+                for (x, y, fw, fh) in faces:
+                    cx, cy = x + fw // 2, y + int(fh * 0.55)
+                    cv2.ellipse(mask, (cx, cy), (int(fw * 0.82), int(fh * 1.02)), 0, 0, 360, 255, -1)
+                detected = len(faces) > 0
+        if not detected:
             return out
 
-        w, h = src.size
-        mask = np.zeros((h, w), dtype=np.uint8)
-        for (x, y, fw, fh) in faces:
-            cx, cy = x + fw // 2, y + int(fh * 0.52)
-            rx = max(1, int(fw * 0.68))
-            ry = max(1, int(fh * 0.82))
-            cv2.ellipse(mask, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
-        feather = max(5, (min(w, h) // 180) | 1)
-        mask = cv2.GaussianBlur(mask, (feather, feather), 0).astype(np.float32) / 255.0
+        # Keep the facial interior pixel-identical. Feather only a narrow 2–4 px rim.
+        edge = max(3, min(9, int(min(w, h) / 350)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge * 2 + 1, edge * 2 + 1))
+        inner = cv2.erode(mask, kernel, iterations=1)
+        alpha = cv2.GaussianBlur(mask, (edge * 2 + 1, edge * 2 + 1), 0.8).astype(np.float32) / 255.0
+        alpha[inner > 0] = 1.0
         src_arr = np.asarray(src, dtype=np.float32)
         out_arr = np.asarray(out, dtype=np.float32)
-        alpha = mask[..., None]
-        blended = src_arr * alpha + out_arr * (1.0 - alpha)
+        blended = src_arr * alpha[..., None] + out_arr * (1.0 - alpha[..., None])
         return Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), "RGBA")
     except Exception:
         return edited.convert("RGBA")
@@ -1862,10 +2025,10 @@ class EditWorker(QThread):
                 updated_cutout_path = ""
                 msg = "Applied Portrait Lens Blur."
             elif self.quick_tool == "remove_bg":
-                self.progress.emit(40, "Cutout", "Running object-aware edge-guided subject cutout...")
-                subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
-                final_img = orig.copy()
-                final_img.putalpha(subject_alpha)
+                self.progress.emit(40, "Cutout", "Running U2-NetP edge-guided subject cutout...")
+                final_img, _alpha_pil = SEGMENTATION_ENGINE.segment_rgba(
+                    self.image_path, scribble_mask=self.scribble_mask, decontaminate_edges=True
+                )
                 cutout_file = str((SESSION_DIR / f"cutout_{ts}.png").resolve())
                 final_img.save(cutout_file, "PNG")
                 updated_cutout_path = cutout_file
@@ -1881,9 +2044,9 @@ class EditWorker(QThread):
                     fg.save(cutout_file, "PNG")
                     updated_cutout_path = cutout_file
                 else:
-                    subject_alpha = extract_accurate_subject_alpha(self.image_path, self.scribble_mask)
-                    fg = orig.copy()
-                    fg.putalpha(subject_alpha)
+                    fg, _alpha_pil = SEGMENTATION_ENGINE.segment_rgba(
+                        self.image_path, scribble_mask=self.scribble_mask, decontaminate_edges=True
+                    )
                     cutout_file = str((SESSION_DIR / f"cutout_{ts}.png").resolve())
                     fg.save(cutout_file, "PNG")
                     updated_cutout_path = cutout_file
@@ -1905,6 +2068,7 @@ class EditWorker(QThread):
                 blended = cv2.addWeighted(bgr, 0.45, smooth, 0.55, 0)
                 rgb = Image.fromarray(cv2.cvtColor(blended, cv2.COLOR_BGR2RGB))
                 final_img = rgb.convert("RGBA")
+                final_img.putalpha(orig.split()[3])
                 updated_cutout_path = ""
                 msg = "Applied Natural Skin Smooth."
             elif self.quick_tool == "relight_warm":
@@ -2044,6 +2208,29 @@ class EditWorker(QThread):
         gc.collect()
         self.progress.emit(100, phase_done, status_note)
         self.finished.emit(out_path, "")
+
+
+class GenerationPreviewDialog(QDialog):
+    def __init__(self, image_path: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("AI Generation Preview")
+        self.resize(820, 680)
+        layout = QVBoxLayout(self)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setMinimumSize(500, 420)
+        self.preview.setStyleSheet("background:#111827; border-radius:10px;")
+        pix = QPixmap(image_path)
+        if not pix.isNull():
+            self.preview.setPixmap(pix.scaled(780, 590, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        layout.addWidget(self.preview, 1)
+        info = QLabel(f"{Path(image_path).name}")
+        info.setAlignment(Qt.AlignCenter)
+        layout.addWidget(info)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
 
 
 class DraggableDock(QFrame):
@@ -2583,8 +2770,8 @@ class InteractiveViewport(QWidget):
         rgba = np.zeros((h, w, 4), dtype=np.uint8)
         restore_px = self._scribble_mask > 200
         erase_px = self._scribble_mask < 55
-        rgba[restore_px] = [16, 185, 129, 112]
-        rgba[erase_px] = [244, 63, 94, 112]
+        rgba[restore_px] = [16, 185, 129, 128]
+        rgba[erase_px] = [244, 63, 94, 128]
         qimg = QImage(rgba.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
         self._mask_overlay_pix = QPixmap.fromImage(qimg)
 
@@ -3124,6 +3311,12 @@ class ImikeepWindow(QMainWindow):
         self._retired_workers: list[QThread] = []
         self._is_busy: bool = False
         self.recent_prompts: list[str] = list(_CFG.get("recent_prompts", []))[:3]
+        self.ai_generation_history: list[dict] = [
+            entry for entry in _CFG.get("ai_generation_history", [])
+            if isinstance(entry, dict) and entry.get("path") and entry.get("source")
+            and Path(entry.get("path", "")).exists()
+        ][-60:]
+        self._pending_generation_source: str | None = None
         self.active_filter: str = "Original"
         self.filter_thumbs: dict[str, FilterCardButton] = {}
         self._preset_slots: list = []
@@ -3403,7 +3596,7 @@ class ImikeepWindow(QMainWindow):
 
         self.face_lock_cb = QCheckBox("Lock facial features (recommended)")
         self.face_lock_cb.setChecked(bool(_CFG.get("face_lock", True)))
-        self.face_lock_cb.setToolTip("Preserve detected face pixels after AI edits to prevent facial reshaping.")
+        self.face_lock_cb.setToolTip("Restore detected facial pixels from the original image; the protected face itself will not be edited.")
         self.face_lock_cb.toggled.connect(lambda checked: save_config({"face_lock": bool(checked)}))
         lay.addWidget(self.face_lock_cb)
 
@@ -3428,8 +3621,78 @@ class ImikeepWindow(QMainWindow):
             self._action_buttons.append(qb)
         lay.addLayout(q_grid)
 
+        history_hdr = QLabel("Previous AI Generations")
+        history_hdr.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        lay.addWidget(history_hdr)
+        self.ai_generation_list = QListWidget()
+        self.ai_generation_list.setMinimumHeight(112)
+        self.ai_generation_list.setMaximumHeight(156)
+        self.ai_generation_list.setIconSize(QSize(64, 54))
+        self.ai_generation_list.setToolTip("Double-click a generation to preview it. Select one and restore it to the canvas.")
+        self.ai_generation_list.itemDoubleClicked.connect(self._preview_selected_generation)
+        lay.addWidget(self.ai_generation_list)
+        gen_actions = QHBoxLayout()
+        self.preview_generation_btn = QPushButton("Preview")
+        self.restore_generation_btn = QPushButton("Restore to Canvas")
+        self.preview_generation_btn.clicked.connect(self._preview_selected_generation)
+        self.restore_generation_btn.clicked.connect(self._restore_selected_generation)
+        gen_actions.addWidget(self.preview_generation_btn)
+        gen_actions.addWidget(self.restore_generation_btn)
+        lay.addLayout(gen_actions)
+
         lay.addStretch()
         return page
+
+    def _refresh_ai_generation_history(self):
+        if not hasattr(self, "ai_generation_list"):
+            return
+        self.ai_generation_list.clear()
+        source = self.current_image
+        entries = [x for x in self.ai_generation_history if x.get("source") == source and Path(x.get("path", "")).exists()]
+        for entry in reversed(entries[-12:]):
+            path = entry["path"]
+            item = QListWidgetItem(QIcon(QPixmap(path).scaled(64, 54, Qt.KeepAspectRatio, Qt.SmoothTransformation)),
+                                   time.strftime("%H:%M:%S", time.localtime(entry.get("created", time.time()))))
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
+            self.ai_generation_list.addItem(item)
+        has_items = self.ai_generation_list.count() > 0
+        self.preview_generation_btn.setEnabled(has_items)
+        self.restore_generation_btn.setEnabled(has_items)
+
+    def _record_ai_generation(self, path: str, source: str | None):
+        if not source or not Path(path).exists():
+            return
+        self.ai_generation_history = [x for x in self.ai_generation_history if x.get("path") != path]
+        self.ai_generation_history.append({"path": path, "source": source, "created": time.time()})
+        self.ai_generation_history = self.ai_generation_history[-60:]
+        save_config({"ai_generation_history": self.ai_generation_history})
+        self._refresh_ai_generation_history()
+
+    def _selected_generation_path(self) -> str | None:
+        if not hasattr(self, "ai_generation_list"):
+            return None
+        item = self.ai_generation_list.currentItem()
+        path = item.data(Qt.UserRole) if item else None
+        return path if path and Path(path).exists() else None
+
+    def _preview_selected_generation(self, *_args):
+        path = self._selected_generation_path()
+        if path:
+            GenerationPreviewDialog(path, self).exec()
+
+    def _restore_selected_generation(self):
+        path = self._selected_generation_path()
+        if not path or self._is_busy:
+            return
+        self.edited_image = path
+        self.subject_source_image = path
+        self.cutout_rgba_path = None
+        self._push_history(path)
+        self.viewport.set_images(self.current_image, self.edited_image)
+        self._refresh_filter_previews()
+        self._update_resolution_footer(path)
+        self.toast.show_message("Restored selected AI generation to the canvas")
 
     def _populate_random_presets(self):
         chosen = random.sample(PROMPT_IDEAS_POOL, min(4, len(PROMPT_IDEAS_POOL)))
@@ -4162,9 +4425,9 @@ class ImikeepWindow(QMainWindow):
                 "You expanded the canvas beyond the original photo bounds."
             )
             msg_box.setInformativeText(
-                "Would you like to fill the transparent area with the AI model, or keep it transparent?"
+                "Fill the expanded area with a local edge-continuation result, or keep it transparent?"
             )
-            btn_expand = msg_box.addButton("Fill Transparent with AI", QMessageBox.AcceptRole)
+            btn_expand = msg_box.addButton("Content-aware Fill", QMessageBox.AcceptRole)
             btn_keep = msg_box.addButton("Keep Transparent", QMessageBox.DestructiveRole)
             btn_cancel = msg_box.addButton("Cancel", QMessageBox.RejectRole)
             msg_box.exec()
@@ -4222,6 +4485,9 @@ class ImikeepWindow(QMainWindow):
         scribble = self.viewport.get_scribble_mask()
         self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
         self.viewport.set_brush_mode("off")
+        # The worker receives its own copy; clear the on-canvas strokes immediately so
+        # old green/red marks never remain over the finished cutout.
+        self.viewport.clear_scribble_mask()
         self._start_worker(source_path=src, quick_tool="remove_bg", scribble_mask=scribble)
 
     # --- LARGE LIVE FILTER PREVIEWS, INTENSITY & TONE SLIDERS ---
@@ -4500,6 +4766,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.dock_crop_btn.setEnabled(True)
         self.viewport.dock_ar_combo.setEnabled(False)
         self._refresh_filter_previews()
+        self._refresh_ai_generation_history()
         self._update_resolution_footer(path)
         self.on_progress(0, "Ready", f"Loaded: {os.path.basename(path)}")
 
@@ -4529,6 +4796,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.dock_crop_btn.setEnabled(False)
         self.viewport.dock_ar_combo.setEnabled(True)
         self._refresh_filter_previews()
+        self._refresh_ai_generation_history()
         self._update_resolution_footer(None)
         self.on_progress(0, "Idle", "Canvas cleared. Ready for Text-to-Image or a new photo.")
 
@@ -4648,6 +4916,7 @@ class ImikeepWindow(QMainWindow):
         if self._is_busy:
             return
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
+        self._pending_generation_source = self.current_image if quick_tool is None else None
         has_source_image = bool(source_path)
         target_size = ASPECT_RATIOS[self.viewport.dock_ar_combo.currentText()] if not has_source_image else None
         init_phase = f"Running {quick_tool.replace('_', ' ').title()}" if quick_tool else "Starting AI Engine"
@@ -4691,7 +4960,10 @@ class ImikeepWindow(QMainWindow):
     def on_finished(self, out_path: str, updated_cutout_path: str):
         self._set_busy_state(False)
         if not out_path or not Path(out_path).exists():
+            self._pending_generation_source = None
             return
+        generation_source = self._pending_generation_source
+        self._pending_generation_source = None
 
         if not self.current_image:
             self.current_image = out_path
@@ -4710,6 +4982,9 @@ class ImikeepWindow(QMainWindow):
                 self.cutout_rgba_path = None
             self._push_history(out_path)
 
+        if generation_source:
+            self._record_ai_generation(out_path, generation_source)
+        self._refresh_ai_generation_history()
         self.viewport.set_images(self.current_image, self.edited_image)
         self._refresh_filter_previews()
         self._update_resolution_footer(out_path)
@@ -4765,6 +5040,14 @@ class ImikeepWindow(QMainWindow):
 
 
 if __name__ == "__main__":
+    from PySide6.QtCore import qInstallMessageHandler
+
+    def _qt_msg_filter(mode, context, message):
+        if "QFont::setPointSize" in message:
+            return
+        sys.stderr.write(message + "\n")
+
+    qInstallMessageHandler(_qt_msg_filter)
     app = QApplication(sys.argv)
     app.setFont(QFont("Segoe UI", 10))
     win = ImikeepWindow()
