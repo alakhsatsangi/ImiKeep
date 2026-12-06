@@ -161,21 +161,21 @@ MODELS_CATALOG = [
         "simple_name": "Photoreal Fast AI (16 GB+ RAM - ~3.2-5.4 GB)",
         "name": "Z-Image Turbo GGUF (16 GB+ RAM - ~3.2-5.4 GB)",
         "repo": "leejet/Z-Image-Turbo-GGUF",
-        "size": "~5.4 GB",
+        "size": "~6.7 GB (diffusion + VAE + text encoder)",
         "license": "Apache 2.0",
         "desc": "High-speed photorealistic diffusion model with natural lighting and skin textures.",
         "files": [
             {
                 "role": "diffusion",
                 "repo": "leejet/Z-Image-Turbo-GGUF",
-                "filename": "z_image_turbo-Q4_K_M.gguf",
-                "match_tokens": ["z_image", ".gguf"],
+                "filename": "z_image_turbo-Q4_K.gguf",
+                "match_tokens": ["z_image_turbo", "q4_k", ".gguf"],
             },
             {
                 "role": "vae",
-                "repo": "Comfy-Org/flux2-dev",
-                "filename": "split_files/vae/flux2-vae.safetensors",
-                "match_tokens": ["vae", ".safetensors"],
+                "repo": "Comfy-Org/Lumina_Image_2.0_Repackaged",
+                "filename": "split_files/vae/ae.safetensors",
+                "match_tokens": ["ae", ".safetensors"],
             },
             {
                 "role": "llm",
@@ -360,50 +360,105 @@ FILTER_PRESETS = [
 ]
 
 
-def read_gguf_architecture(file_path: Path) -> str | None:
-    """Reads general.architecture directly from a GGUF header so text LLMs are never mistaken for diffusion models."""
+def _read_gguf_architecture_info(file_path: Path) -> tuple[str | None, bool]:
+    """Return (architecture, metadata_valid) for a GGUF file.
+
+    Diffusion GGUFs produced for stable-diffusion.cpp may legitimately omit
+    general.architecture. We therefore distinguish a valid metadata section
+    with no architecture from a malformed/truncated GGUF header.
+    """
     try:
         if file_path.suffix.lower() != ".gguf" or not file_path.is_file():
-            return None
+            return None, False
+
+        file_size = file_path.stat().st_size
         with open(file_path, "rb") as f:
-            if f.read(4) != b"GGUF":
-                return None
-            version, _n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
-            if version not in (2, 3):
-                return None
+            def read_exact(size: int) -> bytes:
+                if size < 0 or f.tell() + size > file_size:
+                    raise ValueError("Unexpected end of GGUF file")
+                data = f.read(size)
+                if len(data) != size:
+                    raise ValueError("Truncated GGUF file")
+                return data
 
-            def read_str() -> str:
-                slen = struct.unpack("<Q", f.read(8))[0]
-                if slen > 65536:
+            if read_exact(4) != b"GGUF":
+                return None, False
+
+            version, tensor_count, n_kv = struct.unpack("<IQQ", read_exact(20))
+            if version not in (2, 3) or tensor_count > 10_000_000 or n_kv > 1_000_000:
+                return None, False
+
+            scalar_sizes = {
+                0: 1,   # UINT8
+                1: 1,   # INT8
+                2: 2,   # UINT16
+                3: 2,   # INT16
+                4: 4,   # UINT32
+                5: 4,   # INT32
+                6: 4,   # FLOAT32
+                7: 1,   # BOOL
+                10: 8,  # UINT64
+                11: 8,  # INT64
+                12: 8,  # FLOAT64
+            }
+
+            def read_string() -> str:
+                length = struct.unpack("<Q", read_exact(8))[0]
+                if length > 1_000_000_000:
+                    raise ValueError("Unreasonable GGUF string length")
+                return read_exact(length).decode("utf-8", errors="replace")
+
+            def skip_string() -> None:
+                length = struct.unpack("<Q", read_exact(8))[0]
+                if length > 1_000_000_000 or f.tell() + length > file_size:
                     raise ValueError("Invalid GGUF string length")
-                return f.read(slen).decode("utf-8", errors="replace")
+                f.seek(length, 1)
 
-            scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-
-            def skip_val(vtype: int):
-                if vtype in scalar_sizes:
-                    f.seek(scalar_sizes[vtype], 1)
-                elif vtype == 8:
-                    read_str()
-                elif vtype == 9:
-                    elem_type, count = struct.unpack("<IQ", f.read(12))
-                    if elem_type in scalar_sizes:
-                        f.seek(scalar_sizes[elem_type] * count, 1)
+            def skip_value(value_type: int) -> None:
+                if value_type in scalar_sizes:
+                    read_exact(scalar_sizes[value_type])
+                elif value_type == 8:  # STRING
+                    skip_string()
+                elif value_type == 9:  # ARRAY
+                    element_type, count = struct.unpack("<IQ", read_exact(12))
+                    if count > 100_000_000:
+                        raise ValueError("Unreasonable GGUF array length")
+                    if element_type in scalar_sizes:
+                        byte_count = scalar_sizes[element_type] * count
+                        if f.tell() + byte_count > file_size:
+                            raise ValueError("Truncated GGUF array")
+                        f.seek(byte_count, 1)
+                    elif element_type == 8:
+                        # String arrays (e.g. tokenizer vocabularies) are variable-length.
+                        # Skip every element; truncating this at an arbitrary count can
+                        # misalign parsing of metadata entries that follow the array.
+                        for _ in range(count):
+                            skip_string()
                     else:
-                        for _ in range(min(count, 2048)):
-                            skip_val(elem_type)
+                        raise ValueError("Unsupported nested/unknown GGUF array type")
                 else:
-                    raise ValueError("Unknown GGUF type")
+                    raise ValueError(f"Unknown GGUF metadata value type: {value_type}")
 
-            for _ in range(min(n_kv, 48)):
-                key = read_str()
-                vtype = struct.unpack("<I", f.read(4))[0]
-                if key == "general.architecture" and vtype == 8:
-                    return read_str().strip().lower()
-                skip_val(vtype)
+            architecture = None
+            for _ in range(n_kv):
+                key = read_string()
+                value_type = struct.unpack("<I", read_exact(4))[0]
+                if key == "general.architecture":
+                    if value_type != 8:
+                        raise ValueError("GGUF general.architecture is not a string")
+                    architecture = read_string().strip().lower()
+                else:
+                    skip_value(value_type)
+
+            return architecture, True
     except Exception:
-        pass
-    return None
+        return None, False
+
+
+def read_gguf_architecture(file_path: Path) -> str | None:
+    """Read general.architecture; None is valid for some diffusion GGUFs."""
+    architecture, metadata_valid = _read_gguf_architecture_info(file_path)
+    return architecture if metadata_valid else None
 
 
 def sanitize_prompt(text: str) -> str:
@@ -651,36 +706,88 @@ def detect_hardware():
 
 
 def _is_valid_role_candidate(path: Path, role: str) -> bool:
-    if not path.is_file() or path.stat().st_size <= 1024:
+    if not path.is_file() or path.stat().st_size <= 10240:
         return False
-    arch = read_gguf_architecture(path)
-    if role == "diffusion" and arch in LLM_ONLY_ARCHITECTURES:
-        return False
-    if role == "llm" and arch is not None and arch not in LLM_ONLY_ARCHITECTURES:
-        return False
+    ext = path.suffix.lower()
+    if ext == ".safetensors":
+        try:
+            fsize = path.stat().st_size
+            with open(path, "rb") as f:
+                raw_len = f.read(8)
+                if len(raw_len) < 8:
+                    return False
+                header_len = struct.unpack("<Q", raw_len)[0]
+                if header_len == 0 or header_len > 100_000_000 or (8 + header_len) > fsize:
+                    return False
+                header_json = json.loads(f.read(header_len).decode("utf-8"))
+                return isinstance(header_json, dict) and len(header_json) > 0
+        except Exception:
+            return False
+    if ext == ".gguf":
+        arch, metadata_valid = _read_gguf_architecture_info(path)
+        if not metadata_valid:
+            return False
+        # Some stable-diffusion.cpp diffusion GGUFs have a valid GGUF metadata
+        # section but intentionally omit general.architecture. Accept those for
+        # diffusion roles, while still rejecting known text-LLM architectures.
+        if role == "diffusion" and arch in LLM_ONLY_ARCHITECTURES:
+            return False
+        # Text encoder GGUFs must positively identify as a supported LLM.
+        if role == "llm" and arch not in LLM_ONLY_ARCHITECTURES:
+            return False
     return True
 
 
-def _find_matching_local_file(role: str, expected_filename: str, match_tokens: list[str]) -> Path | None:
-    exact = MODELS_DIR / expected_filename
+def model_storage_dir(model_info: dict) -> Path:
+    """Return an isolated directory for one model and its Hugging Face local cache."""
+    model_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(model_info.get("id", "unknown-model")))
+    return MODELS_DIR / model_id
+
+
+def _find_matching_local_file(
+    role: str,
+    expected_filename: str,
+    match_tokens: list[str],
+    model_dir: Path,
+) -> Path | None:
+    # Prefer the exact repository-relative path. This preserves split_files/... layouts.
+    exact = model_dir / expected_filename
     if _is_valid_role_candidate(exact, role):
         return exact
-    if not MODELS_DIR.exists():
+
+    # Search only inside this model's directory. Never borrow a same-named component
+    # (especially Qwen text encoders) from another model's install/cache.
+    if not model_dir.exists():
         return None
-    for p in MODELS_DIR.rglob("*"):
-        if not _is_valid_role_candidate(p, role):
+    expected_name = Path(expected_filename).name.lower()
+    candidates = []
+    for path in model_dir.rglob("*"):
+        if not _is_valid_role_candidate(path, role):
             continue
-        low = p.name.lower()
-        if match_tokens and all(tok.lower() in low for tok in match_tokens):
-            return p
+        if path.name.lower() == expected_name:
+            candidates.append(path)
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_size)
+
+    tokens = [token.lower() for token in match_tokens if token]
+    if tokens:
+        for path in model_dir.rglob("*"):
+            if _is_valid_role_candidate(path, role):
+                low = path.name.lower()
+                if all(token in low for token in tokens):
+                    return path
     return None
 
 
 def get_model_paths(model_info: dict) -> dict:
+    model_dir = model_storage_dir(model_info)
     paths = {}
-    for f in model_info.get("files", []):
-        matched = _find_matching_local_file(f["role"], f["filename"], f.get("match_tokens", []))
-        paths[f["role"]] = matched if matched is not None else (MODELS_DIR / f["filename"])
+    for item in model_info.get("files", []):
+        role = item["role"]
+        matched = _find_matching_local_file(
+            role, item["filename"], item.get("match_tokens", []), model_dir
+        )
+        paths[role] = matched if matched is not None else (model_dir / item["filename"])
     return paths
 
 
@@ -704,15 +811,16 @@ def is_model_installed(model_info: dict) -> bool:
 
 
 def _resolve_model_path(relative_subpath: str) -> str:
-    """Resolve model paths reliably relative to app_3.py first, then CWD."""
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidate = os.path.join(base_dir, relative_subpath)
-    if os.path.isfile(candidate):
-        return candidate
-    cwd_candidate = os.path.abspath(relative_subpath)
-    if os.path.isfile(cwd_candidate):
-        return cwd_candidate
-    return candidate
+    """Resolve model paths reliably across MODELS_DIR, packaged BASE_DIR, and CWD."""
+    filename = Path(relative_subpath).name
+    for base in (MODELS_DIR, BASE_DIR / "models", BASE_DIR):
+        candidate = base / filename
+        if candidate.is_file():
+            return str(candidate)
+    cwd_candidate = Path.cwd() / relative_subpath
+    if cwd_candidate.is_file():
+        return str(cwd_candidate)
+    return str(MODELS_DIR / filename)
 
 
 def _guided_alpha_refine(rgb_np: np.ndarray, alpha_f32: np.ndarray, radius: int = 4, eps: float = 1e-3) -> np.ndarray:
@@ -775,15 +883,26 @@ class U2NetPOnnxSegmenter:
     STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
     def __init__(self, model_rel_path: str = os.path.join("models", "u2netp.onnx")):
+        self.model_rel_path = model_rel_path
         self.model_path = _resolve_model_path(model_rel_path)
         self._net = None
         self._lock = threading.Lock()
         self._load_error: str | None = None
 
+    def _refresh_model_path(self) -> str:
+        resolved = _resolve_model_path(self.model_rel_path)
+        if resolved != self.model_path:
+            self.model_path = resolved
+            self._net = None
+            self._load_error = None
+        return self.model_path
+
     def is_available(self) -> bool:
-        return os.path.isfile(self.model_path) and self._load_error is None
+        path = self._refresh_model_path()
+        return os.path.isfile(path) and self._load_error is None
 
     def _ensure_loaded(self):
+        self._refresh_model_path()
         if self._net is not None:
             return self._net
         with self._lock:
@@ -806,11 +925,8 @@ class U2NetPOnnxSegmenter:
         orig_h, orig_w = rgb_np.shape[:2]
         net = self._ensure_loaded()
 
-        # 1. Resize to 320x320 & normalize using U2-Net ImageNet statistics
-        resized = cv2.resize(rgb_np, self.INPUT_SIZE, interpolation=cv2.INTER_LINEAR).astype(np.float32)
-        max_val = float(resized.max())
-        if max_val > 1e-6:
-            resized /= max_val
+        # 1. Resize to 320x320 & normalize using fixed [0, 1] scale and ImageNet statistics
+        resized = cv2.resize(rgb_np, self.INPUT_SIZE, interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
         normalized = (resized - self.MEAN) / self.STD
 
         # 2. Convert HWC -> NCHW (1, 3, 320, 320) contiguous float32 blob
@@ -906,24 +1022,32 @@ class SegmentationEngine:
             raw_fg = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 1.0, 0.0).astype(np.float32)
             alpha_f32 = _guided_alpha_refine(rgb_np, raw_fg, radius=4, eps=1e-3)
 
-        # Apply object-aware Smart Keep (>200) / Smart Remove (<55) brush strokes
+        # Apply Smart Keep (>235), Simple Keep (200..235), Smart Remove (<20), Simple Remove (20..55)
         if scribble_mask is not None:
-            work_max = 384
-            scale = min(work_max / float(max(h, w)), 1.0)
-            sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
-            small_bgr = cv2.cvtColor(cv2.resize(rgb_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
-            small_sm = cv2.resize(scribble_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
-            keep_small, erase_small = _grow_connected_brush_regions(small_bgr, small_sm)
+            sm_full = cv2.resize(scribble_mask, (w, h), interpolation=cv2.INTER_NEAREST) if scribble_mask.shape[:2] != (h, w) else scribble_mask
 
-            keep_mask = cv2.resize(keep_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-            erase_mask = cv2.resize(erase_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+            # 1. Smart object-aware flood expansion
+            smart_only = np.full_like(sm_full, 128)
+            smart_only[sm_full > 235] = 255
+            smart_only[sm_full < 20] = 0
+            if np.any(smart_only != 128):
+                work_max = 384
+                scale = min(work_max / float(max(h, w)), 1.0)
+                sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
+                small_bgr = cv2.cvtColor(cv2.resize(rgb_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
+                small_sm = cv2.resize(smart_only, (sw, sh), interpolation=cv2.INTER_NEAREST)
+                keep_small, erase_small = _grow_connected_brush_regions(small_bgr, small_sm)
+                keep_mask = cv2.GaussianBlur(cv2.resize(keep_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32), (0, 0), 1.5)
+                erase_mask = cv2.GaussianBlur(cv2.resize(erase_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32), (0, 0), 1.5)
+                alpha_f32 = np.maximum(alpha_f32, keep_mask) * (1.0 - erase_mask)
 
-            if np.any(keep_mask > 0.05):
-                keep_soft = cv2.GaussianBlur(keep_mask, (0, 0), 1.5)
-                alpha_f32 = np.maximum(alpha_f32, keep_soft)
-            if np.any(erase_mask > 0.05):
-                erase_soft = cv2.GaussianBlur(erase_mask, (0, 0), 1.5)
-                alpha_f32 = alpha_f32 * (1.0 - erase_soft)
+            # 2. Simple manual brush (exact painted strokes only, no smart expansion)
+            simple_keep = ((sm_full >= 200) & (sm_full <= 235)).astype(np.float32)
+            simple_erase = ((sm_full >= 20) & (sm_full <= 55)).astype(np.float32)
+            if np.any(simple_keep > 0):
+                alpha_f32 = np.maximum(alpha_f32, cv2.GaussianBlur(simple_keep, (0, 0), 1.0))
+            if np.any(simple_erase > 0):
+                alpha_f32 = alpha_f32 * (1.0 - cv2.GaussianBlur(simple_erase, (0, 0), 1.0))
 
         alpha_f32 = np.clip(alpha_f32, 0.0, 1.0)
         clean_rgb = _decontaminate_foreground_colors(rgb_np, alpha_f32) if decontaminate_edges else rgb_np
@@ -1614,27 +1738,41 @@ class DownloadWorker(QThread):
         self._cancelled = True
 
     def _resolve_repo_filename(self, api: HfApi, repo_id: str, expected_filename: str, match_tokens: list[str], cache: dict) -> str:
-        try:
-            if repo_id not in cache:
-                cache[repo_id] = api.list_repo_files(repo_id=repo_id)
-            repo_files = cache[repo_id]
-            if expected_filename in repo_files:
-                return expected_filename
-            lower_map = {f.lower(): f for f in repo_files}
-            if expected_filename.lower() in lower_map:
-                return lower_map[expected_filename.lower()]
-            if match_tokens:
-                for rf in repo_files:
-                    rlow = rf.lower()
-                    if all(tok.lower() in rlow for tok in match_tokens):
-                        return rf
-            ext = Path(expected_filename).suffix.lower()
-            for rf in repo_files:
-                if rf.lower().endswith(ext):
-                    return rf
-        except Exception:
-            pass
-        return expected_filename
+        if repo_id not in cache:
+            cache[repo_id] = api.list_repo_files(repo_id=repo_id)
+        repo_files = cache[repo_id]
+        if expected_filename in repo_files:
+            return expected_filename
+
+        lower_map = {name.lower(): name for name in repo_files}
+        if expected_filename.lower() in lower_map:
+            return lower_map[expected_filename.lower()]
+
+        # Resolve only an unambiguous token match. Falling back to the first .gguf
+        # or .safetensors in a repository can install the wrong quantization/model.
+        tokens = [token.lower() for token in match_tokens if token]
+        matches = [
+            name for name in repo_files
+            if tokens and all(token in name.lower() for token in tokens)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            basename_matches = [
+                name for name in matches
+                if Path(name).name.lower() == Path(expected_filename).name.lower()
+            ]
+            if len(basename_matches) == 1:
+                return basename_matches[0]
+            raise RuntimeError(
+                f"Ambiguous repository match for {expected_filename!r} in {repo_id}: "
+                + ", ".join(matches[:8])
+            )
+
+        raise FileNotFoundError(
+            f"Configured file {expected_filename!r} was not found in Hugging Face repo "
+            f"{repo_id!r}. Available candidates did not match tokens: {tokens or 'none'}."
+        )
 
     def run(self):
         files = list(self.model_info.get("files", []))
@@ -1645,7 +1783,7 @@ class DownloadWorker(QThread):
 
         if is_model_installed(self.model_info):
             self.progress.emit(100, "Verified", f"Verified locally: {self.model_info['id']} is ready offline.")
-            self.finished.emit(True, str(MODELS_DIR))
+            self.finished.emit(True, str(model_storage_dir(self.model_info)))
             return
 
         if not has_internet_connection():
@@ -1658,6 +1796,8 @@ class DownloadWorker(QThread):
             return
 
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        model_dir = model_storage_dir(self.model_info)
+        model_dir.mkdir(parents=True, exist_ok=True)
         total_files = len(files)
         worker_ref = self
         api = HfApi()
@@ -1720,7 +1860,7 @@ class DownloadWorker(QThread):
                 hf_hub_download(
                     repo_id=item["repo"],
                     filename=resolved_filename,
-                    local_dir=str(MODELS_DIR),
+                    local_dir=str(model_dir),
                     token=os.getenv("HF_TOKEN") or None,
                     tqdm_class=QtTqdm
                 )
@@ -1733,72 +1873,242 @@ class DownloadWorker(QThread):
                 self.finished.emit(False, str(e))
                 return
 
-        self.progress.emit(100, "Complete", f"Installed {self.model_info['id']} locally. Offline ready.")
-        self.finished.emit(True, str(MODELS_DIR))
+        # Verify the completed package before reporting success.
+        installed, missing = get_model_install_status(self.model_info)
+        if not installed:
+            self.progress.emit(
+                0, "Verification Failed",
+                f"Download finished but validation failed for: {', '.join(missing)}. "
+                f"Check {model_dir} and the configured repository filenames."
+            )
+            self.finished.emit(False, f"verification_failed: {', '.join(missing)}")
+            return
+        self.progress.emit(100, "Complete", f"Installed {self.model_info['id']} in {model_dir}. Offline ready.")
+        self.finished.emit(True, str(model_dir))
 
 
 
+def _get_cascade_classifier_cls():
+    """Safely return OpenCV's CascadeClassifier class if available in this build."""
+    cls = getattr(cv2, "CascadeClassifier", None)
+    if cls is not None:
+        return cls
+    objdet = getattr(cv2, "objdetect", None)
+    if objdet is not None:
+        return getattr(objdet, "CascadeClassifier", None)
+    return None
 
-def preserve_detected_face_pixels(original: Image.Image, edited: Image.Image) -> Image.Image:
-    """Restore source face pixels using a facial oval, with feathering only at its boundary.
 
-    MediaPipe Face Mesh is preferred because a Haar rectangle can miss the eyes/temples.
-    If Face Mesh is unavailable, use a deliberately generous frontal-face ellipse.
+def _resolve_haarcascade_path(filename: str) -> str | None:
+    """Locate a Haar cascade XML file without assuming cv2.data exists."""
+    search_dirs: list[Path] = []
+    cv_data = getattr(cv2, "data", None)
+    haarcascades_dir = getattr(cv_data, "haarcascades", None) if cv_data is not None else None
+    if haarcascades_dir:
+        search_dirs.append(Path(haarcascades_dir))
+    cv_file = getattr(cv2, "__file__", None)
+    if cv_file:
+        search_dirs.append(Path(cv_file).resolve().parent / "data")
+    search_dirs.extend([MODELS_DIR, BASE_DIR / "models", BASE_DIR / "data", BIN_DIR, BASE_DIR])
+
+    for folder in search_dirs:
+        try:
+            candidate = folder / filename
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_yunet_model_path() -> str | None:
+    """Locate an optional YuNet ONNX face detector model if bundled locally."""
+    for folder in (MODELS_DIR, BASE_DIR / "models", BIN_DIR, BASE_DIR):
+        try:
+            if not folder.is_dir():
+                continue
+            for item in folder.iterdir():
+                low = item.name.lower()
+                if item.is_file() and low.endswith(".onnx") and "yunet" in low:
+                    return str(item)
+        except OSError:
+            continue
+    return None
+
+
+def is_face_detector_available() -> bool:
+    """Return True if at least one face detection backend is usable in this environment."""
+    try:
+        import mediapipe as mp
+        sols = getattr(mp, "solutions", None)
+        if sols is not None and (hasattr(sols, "face_mesh") or hasattr(sols, "face_detection")):
+            return True
+    except Exception:
+        pass
+
+    if hasattr(cv2, "FaceDetectorYN") and _resolve_yunet_model_path() is not None:
+        return True
+
+    if _get_cascade_classifier_cls() is not None:
+        for cname in ("haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml", "haarcascade_profileface.xml"):
+            if _resolve_haarcascade_path(cname) is not None:
+                return True
+    return False
+
+
+def build_face_protection_mask(original: Image.Image, max_detection_side: int = 768) -> np.ndarray | None:
     """
+    Returns a uint8 mask (H, W) where 255 = protected face region, 0 = editable background/body.
+    Detection runs on a bounded preview for predictable CPU time, then the mask is
+    scaled back to the original image dimensions. Returns None if no face is detected
+    or if no face detector backend is available in the current OpenCV/MediaPipe build.
+    """
+    try:
+        src_rgb_full = np.asarray(original.convert("RGB"))
+        full_h, full_w = src_rgb_full.shape[:2]
+        scale = min(max_detection_side / float(max(full_w, full_h)), 1.0)
+        if scale < 1.0:
+            det_w = max(1, int(round(full_w * scale)))
+            det_h = max(1, int(round(full_h * scale)))
+            src_rgb = cv2.resize(src_rgb_full, (det_w, det_h), interpolation=cv2.INTER_AREA)
+        else:
+            src_rgb = src_rgb_full
+        h, w = src_rgb.shape[:2]
+        mask = np.zeros((h, w), dtype=np.uint8)
+        detected = False
+
+        # 1. MediaPipe FaceMesh / FaceDetection (if installed and legacy solutions API is present)
+        try:
+            import mediapipe as mp
+            sols = getattr(mp, "solutions", None)
+            if sols is not None and hasattr(sols, "face_mesh"):
+                with sols.face_mesh.FaceMesh(
+                    static_image_mode=True, max_num_faces=4, refine_landmarks=False,
+                    min_detection_confidence=0.40
+                ) as mesh:
+                    result = mesh.process(src_rgb)
+                if getattr(result, "multi_face_landmarks", None):
+                    oval = [
+                        10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361,
+                        288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149,
+                        150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109
+                    ]
+                    for face in result.multi_face_landmarks:
+                        pts = np.array(
+                            [[int(face.landmark[i].x * w), int(face.landmark[i].y * h)] for i in oval],
+                            dtype=np.int32
+                        )
+                        cv2.fillPoly(mask, [pts], 255)
+                    detected = bool(np.any(mask))
+
+            if not detected and sols is not None and hasattr(sols, "face_detection"):
+                with sols.face_detection.FaceDetection(
+                    model_selection=1, min_detection_confidence=0.45
+                ) as fd:
+                    fd_res = fd.process(src_rgb)
+                if getattr(fd_res, "detections", None):
+                    for det in fd_res.detections:
+                        bbox = det.location_data.relative_bounding_box
+                        x = int(bbox.xmin * w)
+                        y = int(bbox.ymin * h)
+                        fw = int(bbox.width * w)
+                        fh = int(bbox.height * h)
+                        if fw > 8 and fh > 8:
+                            cx, cy = x + fw // 2, y + int(fh * 0.50)
+                            cv2.ellipse(mask, (cx, cy), (int(fw * 0.56), int(fh * 0.68)), 0, 0, 360, 255, -1)
+                            detected = True
+        except Exception:
+            detected = bool(np.any(mask))
+
+        # 2. OpenCV YuNet ONNX FaceDetectorYN (works even when CascadeClassifier is absent)
+        if not detected and hasattr(cv2, "FaceDetectorYN"):
+            try:
+                yunet_path = _resolve_yunet_model_path()
+                if yunet_path is not None:
+                    yn = cv2.FaceDetectorYN.create(yunet_path, "", (w, h), 0.75, 0.3, 5000)
+                    bgr = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2BGR)
+                    _, faces_yn = yn.detect(bgr)
+                    if faces_yn is not None:
+                        for row in faces_yn:
+                            x, y, fw, fh = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                            if fw > 8 and fh > 8:
+                                cx, cy = x + fw // 2, y + int(fh * 0.50)
+                                cv2.ellipse(mask, (cx, cy), (int(fw * 0.56), int(fh * 0.68)), 0, 0, 360, 255, -1)
+                                detected = True
+            except Exception:
+                detected = bool(np.any(mask))
+
+        # 3. OpenCV CascadeClassifier (guarded against minimal/headless OpenCV builds)
+        if not detected:
+            cascade_cls = _get_cascade_classifier_cls()
+            if cascade_cls is not None:
+                try:
+                    gray = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2GRAY)
+                    for cname in ("haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml", "haarcascade_profileface.xml"):
+                        xml_path = _resolve_haarcascade_path(cname)
+                        if not xml_path:
+                            continue
+                        detector = cascade_cls(xml_path)
+                        if detector is None or detector.empty():
+                            continue
+                        faces = detector.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=4, minSize=(24, 24))
+                        for (x, y, fw, fh) in faces:
+                            cx, cy = x + fw // 2, y + int(fh * 0.52)
+                            cv2.ellipse(mask, (cx, cy), (int(fw * 0.58), int(fh * 0.72)), 0, 0, 360, 255, -1)
+                            detected = True
+                        if detected:
+                            break
+                except Exception:
+                    detected = bool(np.any(mask))
+
+        if not detected:
+            return None
+
+        pad_k = max(5, (min(w, h) // 90) | 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_k, pad_k))
+        mask = cv2.dilate(mask, kernel, iterations=1)
+        if (w, h) != (full_w, full_h):
+            mask = cv2.resize(mask, (full_w, full_h), interpolation=cv2.INTER_NEAREST)
+        return mask
+    except Exception:
+        return None
+
+
+def preserve_detected_face_pixels(original: Image.Image, edited: Image.Image, face_mask: np.ndarray | None = None) -> Image.Image:
+    """Blends original facial pixels back with local luminance matching so lighting integrates seamlessly."""
     try:
         src = original.convert("RGBA")
         out = edited.convert("RGBA").resize(src.size, Image.Resampling.LANCZOS)
         w, h = src.size
-        src_rgb = np.asarray(src.convert("RGB"))
-        mask = np.zeros((h, w), dtype=np.uint8)
-        detected = False
-        try:
-            import mediapipe as mp
-            if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
-                with mp.solutions.face_mesh.FaceMesh(
-                    static_image_mode=True, max_num_faces=8, refine_landmarks=True,
-                    min_detection_confidence=0.45
-                ) as mesh:
-                    result = mesh.process(src_rgb)
-                if result.multi_face_landmarks:
-                    # Face oval contour indices from the canonical MediaPipe face mesh.
-                    oval = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361,
-                            288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149,
-                            150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103,
-                            67, 109]
-                    for face in result.multi_face_landmarks:
-                        pts = np.array([[int(face.landmark[i].x * w), int(face.landmark[i].y * h)] for i in oval], dtype=np.int32)
-                        cv2.fillPoly(mask, [pts], 255)
-                    detected = bool(np.any(mask))
-        except Exception:
-            detected = False
-
-        if not detected:
-            gray = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2GRAY)
-            cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-            detector = cv2.CascadeClassifier(cascade_path)
-            if not detector.empty():
-                faces = detector.detectMultiScale(gray, scaleFactor=1.06, minNeighbors=4, minSize=(32, 32))
-                for (x, y, fw, fh) in faces:
-                    cx, cy = x + fw // 2, y + int(fh * 0.55)
-                    cv2.ellipse(mask, (cx, cy), (int(fw * 0.82), int(fh * 1.02)), 0, 0, 360, 255, -1)
-                detected = len(faces) > 0
-        if not detected:
+        if face_mask is None:
+            face_mask = build_face_protection_mask(src)
+        if face_mask is None:
             return out
 
-        # Keep the facial interior pixel-identical. Feather only a narrow 2–4 px rim.
-        edge = max(3, min(9, int(min(w, h) / 350)))
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge * 2 + 1, edge * 2 + 1))
-        inner = cv2.erode(mask, kernel, iterations=1)
-        alpha = cv2.GaussianBlur(mask, (edge * 2 + 1, edge * 2 + 1), 0.8).astype(np.float32) / 255.0
+        feather = max(7, (min(w, h) // 65) | 1)
+        alpha = cv2.GaussianBlur(face_mask, (feather, feather), 0).astype(np.float32) / 255.0
+        inner = cv2.erode(face_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather, feather)), iterations=1)
         alpha[inner > 0] = 1.0
-        src_arr = np.asarray(src, dtype=np.float32)
-        out_arr = np.asarray(out, dtype=np.float32)
-        blended = src_arr * alpha[..., None] + out_arr * (1.0 - alpha[..., None])
-        return Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), "RGBA")
+
+        src_rgb = np.asarray(src.convert("RGB"), dtype=np.float32)
+        out_rgb = np.asarray(out.convert("RGB"), dtype=np.float32)
+
+        # Subtle color/exposure adaptation on the transition ring so face matches scene lighting
+        ring = (alpha > 0.05) & (alpha < 0.95)
+        if np.any(ring):
+            src_mean = src_rgb[ring].mean(axis=0)
+            out_mean = out_rgb[ring].mean(axis=0)
+            gain = np.clip(out_mean / np.maximum(src_mean, 1.0), 0.82, 1.22)
+            adapted_src = np.clip(src_rgb * (0.75 + 0.25 * gain), 0, 255)
+        else:
+            adapted_src = src_rgb
+
+        blended_rgb = adapted_src * alpha[..., None] + out_rgb * (1.0 - alpha[..., None])
+        res = Image.fromarray(np.clip(blended_rgb, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
+        res.putalpha(out.split()[3])
+        return res
     except Exception:
         return edited.convert("RGBA")
-
 
 class EditWorker(QThread):
     progress = Signal(int, str, str)
@@ -1843,20 +2153,24 @@ class EditWorker(QThread):
             except Exception:
                 pass
 
-    def _prepare_inference_image(self, image_path: str, ts: int, max_side: int = 512) -> tuple[str, int, int]:
-        with Image.open(image_path) as im:
-            rgb = im.convert("RGB")
-            w, h = rgb.size
-            if self.target_size:
-                new_w, new_h = self.target_size
-            else:
-                scale = min(max_side / float(max(w, h)), 1.0)
-                new_w = max(64, (int(w * scale) // 16) * 16)
-                new_h = max(64, (int(h * scale) // 16) * 16)
-            resized = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
-            temp_input = str((SESSION_DIR / f"infer_in_{ts}.png").resolve())
-            resized.save(temp_input, "PNG")
-            return temp_input, new_w, new_h
+    def _prepare_inference_image(self, source_image: Image.Image, ts: int, max_side: int = 512) -> tuple[str, int, int]:
+        """Prepare a bounded inference copy from an already-decoded source image."""
+        rgb = source_image.convert("RGB")
+        w, h = rgb.size
+        if self.target_size:
+            new_w, new_h = self.target_size
+            scale = min(max_side / float(max(new_w, new_h)), 1.0)
+            new_w = max(64, (int(new_w * scale) // 16) * 16)
+            new_h = max(64, (int(new_h * scale) // 16) * 16)
+        else:
+            scale = min(max_side / float(max(w, h)), 1.0)
+            new_w = max(64, (int(w * scale) // 16) * 16)
+            new_h = max(64, (int(h * scale) // 16) * 16)
+        resized = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        temp_input = str((SESSION_DIR / f"infer_in_{ts}.png").resolve())
+        # A low PNG compression level avoids spending unnecessary CPU time on a temporary file.
+        resized.save(temp_input, "PNG", compress_level=1)
+        return temp_input, new_w, new_h
 
     def _run_sd_subprocess(self, cmd: list[str], base_pct: int = 30) -> tuple[bool, str]:
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -1962,42 +2276,47 @@ class EditWorker(QThread):
             return bg
         return Image.new("RGBA", size, bg_spec)
 
-    def _build_sd_command(self, sd_exe: Path, paths: dict, out_path: str, w: int, h: int, ref_img_path: str | None = None) -> list[str]:
+    def _build_sd_command(
+        self,
+        sd_exe: Path,
+        paths: dict,
+        out_path: str,
+        w: int,
+        h: int,
+        ref_img_path: str | None = None,
+        mask_img_path: str | None = None,
+    ) -> list[str]:
         mid = self.model_info["id"]
         is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid) or ("sd35" in mid)
         is_fast_distilled = ("lightning" in mid) or ("z-image" in mid) or ("klein" in mid)
 
         if is_modern_dit:
-            cmd = [str(sd_exe), "--diffusion-model", str(paths["diffusion"])]
+            cmd = [str(sd_exe), "--diffusion-model", str(Path(paths["diffusion"]).resolve())]
             if "vae" in paths and Path(paths["vae"]).exists():
-                cmd += ["--vae", str(paths["vae"])]
+                cmd += ["--vae", str(Path(paths["vae"]).resolve())]
             if "llm" in paths and Path(paths["llm"]).exists():
-                cmd += ["--llm", str(paths["llm"])]
+                cmd += ["--llm", str(Path(paths["llm"]).resolve())]
         else:
-            cmd = [str(sd_exe), "-m", str(paths["diffusion"])]
+            cmd = [str(sd_exe), "-m", str(Path(paths["diffusion"]).resolve())]
 
         if ref_img_path:
-            if "flux" in mid or "qwen-image-edit" in mid:
+            is_ref_editor = ("flux" in mid) or ("qwen-image-edit" in mid)
+            if is_ref_editor and self.quick_tool != "crop":
                 cmd += ["-r", ref_img_path]
             else:
-                cmd += ["-i", ref_img_path, "--strength", str(round(self.strength, 2))]
+                cmd += ["-i", ref_img_path, "--strength", str(round(1.0 if self.quick_tool == "crop" else self.strength, 2))]
+                if mask_img_path and Path(mask_img_path).exists():
+                    cmd += ["--mask", mask_img_path]
 
         effective_prompt = self.prompt
-        if ref_img_path:
-            effective_prompt = (
-                f"{self.prompt}. "
-                "IDENTITY AND FACIAL STRUCTURE PRESERVATION: preserve the exact same person and identity "
-                "from the reference image. Do not alter facial geometry, face shape, jawline, cheekbones, "
-                "eyes, eyelids, eyebrows, nose, lips, mouth, ears, hairline, age, expression, skin texture, "
-                "or natural asymmetries. Keep the original face pixel-faithful and unchanged; edit only the "
-                "explicitly requested non-facial regions. Do not beautify, re-sculpt, re-age, or reinterpret "
-                "the subject. Maintain original body proportions and pose unless explicitly requested."
-            )
+        if ref_img_path and self.face_lock and self.quick_tool != "crop":
+            effective_prompt = f"{self.prompt}, preserve exact original face identity and expression, edit only surrounding region"
+
         cmd += [
             "-p", effective_prompt,
             "--cfg-scale", "1.0" if is_modern_dit else "5.0",
             "--sampling-method", "euler",
-            "--steps", "4" if is_fast_distilled else "16",
+            "--steps", "8" if "z-image" in mid else ("4" if is_fast_distilled else "16"),
             "-W", str(w),
             "-H", str(h),
             "--seed", "-1",
@@ -2007,7 +2326,7 @@ class EditWorker(QThread):
             "-o", out_path,
         ]
         return cmd
-
+    
     def run(self):
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
         ts = int(time.time() * 1000)
@@ -2088,30 +2407,65 @@ class EditWorker(QThread):
                 msg = "Flipped horizontally."
             elif self.quick_tool == "crop":
                 if self.crop_box is not None:
-                    self.progress.emit(45, "Cropping", "Applying crop / expanding canvas...")
-                    final_img = expand_transparent_canvas(orig, self.crop_box, self.fill_transparent)
-                    updated_cutout_path = ""
-                    if self.fill_transparent:
-                        msg = f"Expanded & filled canvas ({final_img.width}x{final_img.height} px)."
-                    else:
+                    if not self.fill_transparent:
+                        self.progress.emit(45, "Cropping", "Applying crop / expanding transparent canvas...")
+                        final_img = expand_transparent_canvas(orig, self.crop_box, fill_transparent=False)
+                        updated_cutout_path = ""
                         msg = f"Applied crop ({final_img.width}x{final_img.height} px)."
-                else:
-                    w, h = orig.size
-                    ratio_str = self.extra_param or "1:1"
-                    rw, rh = map(int, ratio_str.split(":"))
-                    target_ratio = rw / float(rh)
-                    cur_ratio = w / float(h)
-                    if cur_ratio > target_ratio:
-                        new_w = int(h * target_ratio)
-                        left = (w - new_w) // 2
-                        box = (left, 0, left + new_w, h)
                     else:
-                        new_h = int(w / target_ratio)
-                        top = (h - new_h) // 2
-                        box = (0, top, w, top + new_h)
-                    final_img = orig.crop(box)
-                    updated_cutout_path = ""
-                    msg = f"Cropped to {ratio_str} ({final_img.width}x{final_img.height} px)."
+                        self.progress.emit(25, "AI Outpaint", "Preparing AI outpaint canvas & mask...")
+                        expanded_rgba = expand_transparent_canvas(orig, self.crop_box, fill_transparent=False)
+                        ew, eh = expanded_rgba.size
+                        alpha_np = np.asarray(expanded_rgba.split()[3], dtype=np.uint8)
+                        # 255 where newly expanded transparent border needs AI generation, 0 where original photo is locked
+                        outpaint_mask = np.where(alpha_np < 250, 255, 0).astype(np.uint8)
+
+                        # Seed initial canvas with neutral blurred edge context for smooth diffusion transition
+                        seed_canvas = expand_transparent_canvas(orig, self.crop_box, fill_transparent=True).convert("RGB")
+                        sd_exe = find_valid_sd_binary()
+                        paths = get_model_paths(self.model_info)
+                        installed_ok, missing_files = get_model_install_status(self.model_info)
+
+                        if sd_exe is not None and installed_ok and paths:
+                            scale = min(640.0 / float(max(ew, eh)), 1.0)
+                            iw = max(64, (int(ew * scale) // 16) * 16)
+                            ih = max(64, (int(eh * scale) // 16) * 16)
+                            in_path = str((SESSION_DIR / f"outpaint_in_{ts}.png").resolve())
+                            msk_path = str((SESSION_DIR / f"outpaint_msk_{ts}.png").resolve())
+                            seed_canvas.resize((iw, ih), Image.Resampling.LANCZOS).save(in_path, "PNG")
+                            Image.fromarray(outpaint_mask, mode="L").resize((iw, ih), Image.Resampling.NEAREST).save(msk_path, "PNG")
+
+                            user_p = self.prompt or "seamlessly extend and continue the scene naturally, matching lighting, perspective, and textures"
+                            saved_p = self.prompt
+                            self.prompt = user_p
+                            self.progress.emit(40, "AI Outpaint", f"Generating AI canvas fill ({iw}x{ih})...")
+                            cmd = self._build_sd_command(sd_exe, paths, out_path, iw, ih, ref_img_path=in_path, mask_img_path=msk_path)
+                            ok, detail = self._run_sd_subprocess(cmd, base_pct=40)
+                            self.prompt = saved_p
+                            for tmp_f in (in_path, msk_path):
+                                try:
+                                    Path(tmp_f).unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+
+                            if ok and Path(out_path).exists():
+                                with Image.open(out_path) as gen_im:
+                                    gen_full = gen_im.convert("RGBA").resize((ew, eh), Image.Resampling.LANCZOS)
+                                # Feather seam and composite exact original pixels back over the center
+                                soft_mask = cv2.GaussianBlur(outpaint_mask, (15, 15), 0).astype(np.float32) / 255.0
+                                gen_arr = np.asarray(gen_full, dtype=np.float32)
+                                base_arr = np.asarray(seed_canvas.convert("RGBA"), dtype=np.float32)
+                                merged = gen_arr * soft_mask[..., None] + base_arr * (1.0 - soft_mask[..., None])
+                                final_img = Image.fromarray(np.clip(merged, 0, 255).astype(np.uint8), "RGBA")
+                                final_img.alpha_composite(expanded_rgba)
+                                msg = f"AI Outpaint Fill completed ({ew}x{eh} px)."
+                            else:
+                                final_img = seed_canvas.convert("RGBA")
+                                msg = f"AI Outpaint fallback ({detail}); filled with local edge continuation."
+                        else:
+                            final_img = seed_canvas.convert("RGBA")
+                            msg = "No diffusion model installed; filled with local edge continuation (Download an AI model in Settings for AI Fill)."
+                        updated_cutout_path = ""
             else:
                 final_img = orig
                 msg = "Done."
@@ -2159,55 +2513,102 @@ class EditWorker(QThread):
             return
 
         # --- IMAGE-TO-IMAGE / PROMPT EDIT MODE ---
-        self.progress.emit(15, "Preparing Image", "Step 1/2: Resizing input to safe 512px inference canvas...")
-        with Image.open(self.image_path) as im:
-            orig = im.convert("RGBA")
-        out_size = self.target_size if self.target_size else orig.size
-
-        status_note = "Done. Processed 100% locally on your device."
-        phase_done = "Complete"
-
-        if sd_exe is not None and installed_ok and paths:
-            temp_input_path, infer_w, infer_h = self._prepare_inference_image(self.image_path, ts, max_side=512)
-            self.progress.emit(25, "Running Diffusion", f"Step 2/2: Running {self.model_info['id']} ({infer_w}x{infer_h}) locally...")
-            cmd = self._build_sd_command(sd_exe, paths, out_path, infer_w, infer_h, ref_img_path=temp_input_path)
-            ok, detail = self._run_sd_subprocess(cmd, base_pct=25)
-            try:
-                Path(temp_input_path).unlink(missing_ok=True)
-            except Exception:
-                pass
-
+        self.progress.emit(15, "Preparing Image", "Step 1/2: Opening source image...")
+        temp_input_path = None
+        face_mask_path = None
+        f_mask = None
+        try:
+            with Image.open(self.image_path) as im:
+                orig = im.convert("RGBA")
+                orig.load()
+            out_size = self.target_size if self.target_size else orig.size
             if self._cancelled:
-                self.progress.emit(0, "Cancelled", "Edit cancelled.")
+                self.progress.emit(0, "Cancelled", "Edit cancelled while opening the source image.")
                 self.finished.emit("", "")
                 return
 
-            if ok and Path(out_path).exists():
-                with Image.open(out_path) as ed_im:
-                    edited = ed_im.convert("RGBA").resize(out_size, Image.Resampling.LANCZOS)
-            else:
-                edited = self._instant_local_edit(orig)
-                phase_done = "Instant Fallback"
-                status_note = f"Diffusion notice ({detail}); applied Instant Local Mode."
-        else:
-            self.progress.emit(55, "Instant Edit", "Applying Instant Local Mode...")
-            edited = self._instant_local_edit(orig)
-            phase_done = "Instant Mode"
-            if missing_files:
-                status_note = f"Applied Instant Local Mode (Missing: {', '.join(missing_files)} in Settings)."
-            elif paths and sd_exe is None:
-                status_note = "Applied Instant Local Mode. Place win-x64 sd-cli.exe/sd.exe in bin/ for Diffusion."
+            status_note = "Done. Processed 100% locally on your device."
+            phase_done = "Complete"
 
-        if out_size != edited.size:
-            edited = edited.resize(out_size, Image.Resampling.LANCZOS)
-        if self.face_lock and self.image_path:
-            self.progress.emit(92, "Protecting Identity", "Restoring detected source-face pixels to preserve facial geometry...")
-            edited = preserve_detected_face_pixels(orig, edited)
-        edited.save(out_path, "PNG")
-        del orig, edited
-        gc.collect()
-        self.progress.emit(100, phase_done, status_note)
-        self.finished.emit(out_path, "")
+            if sd_exe is not None and installed_ok and paths:
+                self.progress.emit(17, "Preparing Image", f"Source loaded ({orig.width}x{orig.height}). Creating 512px inference copy...")
+                temp_input_path, infer_w, infer_h = self._prepare_inference_image(orig, ts, max_side=512)
+                self.progress.emit(20, "Preparing Image", f"Inference image ready ({infer_w}x{infer_h}).")
+                if self._cancelled:
+                    self.progress.emit(0, "Cancelled", "Edit cancelled during image preparation.")
+                    self.finished.emit("", "")
+                    return
+
+                if self.face_lock:
+                    if is_face_detector_available():
+                        self.progress.emit(21, "Face Protection", "Detecting faces on a reduced preview (this can take a few seconds)...")
+                        f_mask = build_face_protection_mask(orig, max_detection_side=768)
+                        if f_mask is not None:
+                            # 0 = locked face, 255 = editable region
+                            self.progress.emit(23, "Face Protection", "Face detected. Preparing the editable-region mask...")
+                            inv_mask = Image.fromarray(255 - f_mask, mode="L").resize((infer_w, infer_h), Image.Resampling.NEAREST)
+                            face_mask_path = str((SESSION_DIR / f"facemask_{ts}.png").resolve())
+                            inv_mask.save(face_mask_path, "PNG", compress_level=1)
+                        else:
+                            self.progress.emit(23, "Face Protection", "No face detected. Continuing without a face mask...")
+                    else:
+                        self.progress.emit(23, "Face Protection", "Face detector unavailable in OpenCV build. Continuing without face mask...")
+
+                if self._cancelled:
+                    self.progress.emit(0, "Cancelled", "Edit cancelled during face protection.")
+                    self.finished.emit("", "")
+                    return
+
+                self.progress.emit(25, "Running Diffusion", f"Step 2/2: Running {self.model_info['id']} ({infer_w}x{infer_h}) locally...")
+                cmd = self._build_sd_command(sd_exe, paths, out_path, infer_w, infer_h, ref_img_path=temp_input_path, mask_img_path=face_mask_path)
+                ok, detail = self._run_sd_subprocess(cmd, base_pct=25)
+                for tmp_p in (temp_input_path, face_mask_path):
+                    if tmp_p:
+                        try:
+                            Path(tmp_p).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+
+                if self._cancelled:
+                    self.progress.emit(0, "Cancelled", "Edit cancelled.")
+                    self.finished.emit("", "")
+                    return
+
+                if ok and Path(out_path).exists():
+                    with Image.open(out_path) as ed_im:
+                        edited = ed_im.convert("RGBA").resize(out_size, Image.Resampling.LANCZOS)
+                else:
+                    edited = self._instant_local_edit(orig)
+                    phase_done = "Instant Fallback"
+                    status_note = f"Diffusion notice ({detail}); applied Instant Local Mode."
+            else:
+                self.progress.emit(55, "Instant Edit", "Applying Instant Local Mode...")
+                edited = self._instant_local_edit(orig)
+                phase_done = "Instant Mode"
+                if missing_files:
+                    status_note = f"Applied Instant Local Mode (Missing: {', '.join(missing_files)} in Settings)."
+                elif paths and sd_exe is None:
+                    status_note = "Applied Instant Local Mode. Place win-x64 sd-cli.exe/sd.exe in bin/ for Diffusion."
+
+            if out_size != edited.size:
+                edited = edited.resize(out_size, Image.Resampling.LANCZOS)
+            if self.face_lock and self.image_path:
+                self.progress.emit(92, "Protecting Identity", "Restoring detected source-face pixels to preserve facial geometry...")
+                edited = preserve_detected_face_pixels(orig, edited, face_mask=f_mask)
+            edited.save(out_path, "PNG")
+            del orig, edited
+            gc.collect()
+            self.progress.emit(100, phase_done, status_note)
+            self.finished.emit(out_path, "")
+        except Exception as e:
+            for tmp_p in (temp_input_path, face_mask_path):
+                if tmp_p:
+                    try:
+                        Path(tmp_p).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            self.progress.emit(0, "Image Preparation Error", f"Could not prepare image for inference: {e}")
+            self.finished.emit("", "")
 
 
 class GenerationPreviewDialog(QDialog):
@@ -2310,6 +2711,7 @@ class InteractiveViewport(QWidget):
         self._orig_pix: QPixmap | None = None
         self._edit_pix: QPixmap | None = None
         self._live_preview_pix: QPixmap | None = None
+        self._checker_pix: QPixmap | None = None
 
         self._is_processing = False
         self._sweep_pos = 0.0
@@ -2476,8 +2878,22 @@ class InteractiveViewport(QWidget):
         btn.setCursor(Qt.PointingHandCursor)
         return btn
 
+    def _rebuild_checker_pixmap(self):
+        tile = 14
+        c1 = QColor("#f8fafc") if self.theme_mode == "white" else QColor("#151922")
+        c2 = QColor("#cbd5e1") if self.theme_mode == "white" else QColor("#1e2430")
+        pix = QPixmap(tile * 2, tile * 2)
+        painter = QPainter(pix)
+        painter.fillRect(0, 0, tile, tile, c1)
+        painter.fillRect(tile, 0, tile, tile, c2)
+        painter.fillRect(0, tile, tile, tile, c2)
+        painter.fillRect(tile, tile, tile, tile, c1)
+        painter.end()
+        self._checker_pix = pix
+
     def apply_theme(self, theme: str):
         self.theme_mode = theme
+        self._rebuild_checker_pixmap()
         if theme == "white":
             self.empty_title.setStyleSheet("font-size: 21px; font-weight: 700; color: #0f172a; background: transparent;")
             self.empty_sub.setStyleSheet("font-size: 12px; color: #475569; background: transparent;")
@@ -2790,7 +3206,8 @@ class InteractiveViewport(QWidget):
         ix = int(nx * w)
         iy = int(ny * h)
         scaled_radius = max(3, int(self.brush_radius * (w / max(1.0, r.width()))))
-        val = 255 if self.brush_mode == "restore" else 0
+        val_map = {"restore": 255, "simple_restore": 218, "erase": 0, "simple_erase": 38}
+        val = val_map.get(self.brush_mode, 128)
         if self._last_brush_pt is not None:
             cv2.line(self._scribble_mask, self._last_brush_pt, (ix, iy), val, thickness=scaled_radius * 2)
         cv2.circle(self._scribble_mask, (ix, iy), scaled_radius, val, -1)
@@ -2964,16 +3381,11 @@ class InteractiveViewport(QWidget):
         p.setClipRect(self.rect().adjusted(4, 4, -4, -4))
 
         board_rect = target_rect.united(self._crop_widget_rect(target_rect)) if self.crop_active else target_rect
+        if self._checker_pix is None or self._checker_pix.isNull():
+            self._rebuild_checker_pixmap()
         p.save()
         p.setClipRect(board_rect, Qt.IntersectClip)
-        tile = 14
-        c1 = QColor("#f8fafc") if self.theme_mode == "white" else QColor("#151922")
-        c2 = QColor("#cbd5e1") if self.theme_mode == "white" else QColor("#1e2430")
-        x0, y0 = int(board_rect.left()), int(board_rect.top())
-        x1, y1 = int(board_rect.right()) + tile, int(board_rect.bottom()) + tile
-        for yy in range(y0, y1, tile):
-            for xx in range(x0, x1, tile):
-                p.fillRect(xx, yy, tile, tile, c1 if (((xx - x0) // tile + (yy - y0) // tile) % 2 == 0) else c2)
+        p.drawTiledPixmap(board_rect.toRect(), self._checker_pix)
         p.restore()
 
         p.save()
@@ -3039,7 +3451,7 @@ class InteractiveViewport(QWidget):
                 p.drawText(QPointF(cw.left() + 4, max(76.0, cw.top() - 6)), tag)
 
         if self.brush_mode != "off" and self._hover_pos is not None:
-            ring_col = QColor("#10b981") if self.brush_mode == "restore" else QColor("#f43f5e")
+            ring_col = QColor("#10b981") if "restore" in self.brush_mode else QColor("#f43f5e")
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(ring_col, 2.0))
             p.drawEllipse(self._hover_pos, self.brush_radius, self.brush_radius)
@@ -3258,8 +3670,8 @@ class BackdropPreviewCanvas(QWidget):
         # Convert preview-space offsets into output-canvas pixels.
         px_per_out_x = cw / float(ow)
         px_per_out_y = ch / float(oh)
-        left = int(round((ow - nw) / 2 - self.offset.x() / px_per_out_x))
-        top = int(round((oh - nh) / 2 - self.offset.y() / px_per_out_y))
+        left = int(round((ow - nw) / 2 + self.offset.x() / px_per_out_x))
+        top = int(round((oh - nh) / 2 + self.offset.y() / px_per_out_y))
         out.alpha_composite(resized, (left, top))
         return out
 
@@ -3281,7 +3693,8 @@ class BackdropPositionDialog(QDialog):
         self.scale_slider.valueChanged.connect(self.canvas.set_scale)
         scale_row.addWidget(self.scale_slider, stretch=1)
         layout.addLayout(scale_row)
-        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Apply)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
+        buttons.button(QDialogButtonBox.Ok).setText("Apply")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -3511,8 +3924,13 @@ class ImikeepWindow(QMainWindow):
         QShortcut(QKeySequence.Redo, self, activated=self.redo_edit)
         QShortcut(QKeySequence.Paste, self, activated=self.paste_from_clipboard)
         QShortcut(QKeySequence.Copy, self, activated=self.copy_to_clipboard)
-        QShortcut(QKeySequence(Qt.Key_Return), self, activated=self._on_global_enter)
-        QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._on_global_enter)
+        self._tone_preview_proxy: Image.Image | None = None
+        self._tone_preview_proxy_src: str | None = None
+
+        sc_return = QShortcut(QKeySequence(Qt.Key_Return), self, activated=self._on_global_enter)
+        sc_return.setContext(Qt.WindowShortcut)
+        sc_enter = QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._on_global_enter)
+        sc_enter.setContext(Qt.WindowShortcut)
 
         self.ram_timer = QTimer(self)
         self.ram_timer.setInterval(3000)
@@ -3648,11 +4066,17 @@ class ImikeepWindow(QMainWindow):
             return
         self.ai_generation_list.clear()
         source = self.current_image
+        if not source:
+            self.preview_generation_btn.setEnabled(False)
+            self.restore_generation_btn.setEnabled(False)
+            return
         entries = [x for x in self.ai_generation_history if x.get("source") == source and Path(x.get("path", "")).exists()]
         for entry in reversed(entries[-12:]):
             path = entry["path"]
-            item = QListWidgetItem(QIcon(QPixmap(path).scaled(64, 54, Qt.KeepAspectRatio, Qt.SmoothTransformation)),
-                                   time.strftime("%H:%M:%S", time.localtime(entry.get("created", time.time()))))
+            item = QListWidgetItem(
+                QIcon(QPixmap(path).scaled(64, 54, Qt.KeepAspectRatio, Qt.SmoothTransformation)),
+                time.strftime("%H:%M:%S", time.localtime(entry.get("created", time.time())))
+            )
             item.setData(Qt.UserRole, path)
             item.setToolTip(path)
             self.ai_generation_list.addItem(item)
@@ -3902,25 +4326,32 @@ class ImikeepWindow(QMainWindow):
         bb_hdr.setStyleSheet("font-size: 11px; font-weight: 700;")
         bb_lay.addWidget(bb_hdr)
 
-        brush_btn_row = QHBoxLayout()
+        brush_btn_grid = QGridLayout()
+        brush_btn_grid.setSpacing(5)
         self.brush_restore_btn = QPushButton("Smart Keep")
-        self.brush_restore_btn.setCheckable(True)
         self.brush_erase_btn = QPushButton("Smart Remove")
-        self.brush_erase_btn.setCheckable(True)
+        self.simple_restore_btn = QPushButton("Simple Keep")
+        self.simple_erase_btn = QPushButton("Simple Remove")
         self.brush_off_btn = QPushButton("Clear Mode")
         self.brush_off_btn.setVisible(False)
         self.brush_off_btn.setCheckable(True)
-        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
 
         self.brush_mode_group = QButtonGroup(self)
         self.brush_mode_group.setExclusive(False)
-        for b, mode in ((self.brush_restore_btn, "restore"), (self.brush_erase_btn, "erase")):
+        brush_specs = [
+            (self.brush_restore_btn, "restore", 0, 0),
+            (self.brush_erase_btn, "erase", 0, 1),
+            (self.simple_restore_btn, "simple_restore", 1, 0),
+            (self.simple_erase_btn, "simple_erase", 1, 1),
+        ]
+        for b, mode, r, c in brush_specs:
             b.setCheckable(True)
+            b.setChecked(False)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda checked=False, m=mode: self._set_mask_brush_mode(m if checked else "off"))
             self.brush_mode_group.addButton(b)
-            brush_btn_row.addWidget(b)
-        bb_lay.addLayout(brush_btn_row)
+            brush_btn_grid.addWidget(b, r, c)
+        bb_lay.addLayout(brush_btn_grid)
 
         bs_row = QHBoxLayout()
         self.brush_size_lbl = QLabel("Brush Size: 28px")
@@ -4138,8 +4569,7 @@ class ImikeepWindow(QMainWindow):
         save_config({"active_tab": int(idx)})
         if idx != 3:
             if self.viewport.brush_mode != "off":
-                self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
-                self.viewport.set_brush_mode("off")
+                self._set_mask_brush_mode("off")
             if self.viewport.crop_active:
                 self.viewport.cancel_crop_mode()
         self.inspector_stack.setCurrentIndex(idx)
@@ -4364,8 +4794,7 @@ class ImikeepWindow(QMainWindow):
                 "16:9 (768x448)": 16.0 / 9.0,
             }
             chosen_ar = ratio_map.get(self.viewport.dock_ar_combo.currentText())
-            self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
-            self.viewport.set_brush_mode("off")
+            self._set_mask_brush_mode("off")
             self.viewport.start_crop_mode(chosen_ar)
             self.toast.show_message("Adjust crop box, then click Crop again or press Enter to apply")
         else:
@@ -4374,7 +4803,7 @@ class ImikeepWindow(QMainWindow):
             self.viewport.dock_ar_combo.setEnabled(False)
 
     def _on_global_enter(self):
-        if self.viewport.crop_active:
+        if self.viewport.crop_active and not self.viewport.prompt_input.hasFocus():
             self._commit_crop_canvas()
 
     # --- LOCKED CROP & CANVAS EXPANSION HANDLERS ---
@@ -4383,8 +4812,7 @@ class ImikeepWindow(QMainWindow):
         if not active:
             self.toast.show_message("Open a photo first to crop or expand canvas")
             return
-        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
-        self.viewport.set_brush_mode("off")
+        self._set_mask_brush_mode("off")
         self.viewport.start_crop_mode(aspect_ratio)
         self.viewport.dock_ar_combo.setEnabled(True)
         self.toast.show_message(f"Crop frame active ({label}) - drag corners or move box")
@@ -4427,7 +4855,7 @@ class ImikeepWindow(QMainWindow):
             msg_box.setInformativeText(
                 "Fill the expanded area with a local edge-continuation result, or keep it transparent?"
             )
-            btn_expand = msg_box.addButton("Content-aware Fill", QMessageBox.AcceptRole)
+            btn_expand = msg_box.addButton("AI Outpaint Fill", QMessageBox.AcceptRole)
             btn_keep = msg_box.addButton("Keep Transparent", QMessageBox.DestructiveRole)
             btn_cancel = msg_box.addButton("Cancel", QMessageBox.RejectRole)
             msg_box.exec()
@@ -4450,23 +4878,39 @@ class ImikeepWindow(QMainWindow):
 
     # --- SMART OBJECT BRUSH HANDLERS ---
     def _set_mask_brush_mode(self, mode: str):
+        all_btns = (
+            self.brush_restore_btn,
+            self.brush_erase_btn,
+            self.simple_restore_btn,
+            self.simple_erase_btn,
+        )
         if mode != "off" and not (self.edited_image or self.current_image):
-            self.brush_restore_btn.setChecked(False)
-            self.brush_erase_btn.setChecked(False)
+            for b in all_btns:
+                b.setChecked(False)
             self.viewport.set_brush_mode("off")
-            self.toast.show_message("Open a photo first to use Smart Brush")
+            self.toast.show_message("Open a photo first to use Cutout Brush")
             return
-        self.brush_restore_btn.blockSignals(True)
-        self.brush_erase_btn.blockSignals(True)
-        self.brush_restore_btn.setChecked(mode == "restore")
-        self.brush_erase_btn.setChecked(mode == "erase")
-        self.brush_restore_btn.blockSignals(False)
-        self.brush_erase_btn.blockSignals(False)
+
+        btn_map = {
+            "restore": self.brush_restore_btn,
+            "erase": self.brush_erase_btn,
+            "simple_restore": self.simple_restore_btn,
+            "simple_erase": self.simple_erase_btn,
+        }
+        for m_key, btn in btn_map.items():
+            btn.blockSignals(True)
+            btn.setChecked(mode == m_key)
+            btn.blockSignals(False)
+
         self.viewport.set_brush_mode(mode, self.brush_size_slider.value())
         if mode == "restore":
-            self.toast.show_message("Paint over the subject/object to keep it (green mask)")
+            self.toast.show_message("Smart Keep: auto-expands across touched object (green)")
         elif mode == "erase":
-            self.toast.show_message("Paint over the object/background to remove it (red mask)")
+            self.toast.show_message("Smart Remove: auto-expands across touched object (red)")
+        elif mode == "simple_restore":
+            self.toast.show_message("Simple Keep: restores exact painted strokes only")
+        elif mode == "simple_erase":
+            self.toast.show_message("Simple Remove: erases exact painted strokes only")
 
     def _on_brush_size_changed(self, val: int):
         self.brush_size_lbl.setText(f"Brush Size: {val}px")
@@ -4483,8 +4927,7 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Open a photo first")
             return
         scribble = self.viewport.get_scribble_mask()
-        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
-        self.viewport.set_brush_mode("off")
+        self._set_mask_brush_mode("off")
         # The worker receives its own copy; clear the on-canvas strokes immediately so
         # old green/red marks never remain over the finished cutout.
         self.viewport.clear_scribble_mask()
@@ -4520,29 +4963,55 @@ class ImikeepWindow(QMainWindow):
         lbl.setText(f"{name}: {val:+d}%" if val != 0 else f"{name}: 0%")
         self._update_live_tone_preview()
 
+    def _invalidate_tone_preview_proxy(self):
+        self._tone_preview_proxy = None
+        self._tone_preview_proxy_src = None
+
+    def _get_tone_preview_proxy(self, active_src: str | None) -> Image.Image | None:
+        if not active_src:
+            self._invalidate_tone_preview_proxy()
+            return None
+        if self._tone_preview_proxy is not None and self._tone_preview_proxy_src == active_src:
+            return self._tone_preview_proxy
+        if not Path(active_src).exists():
+            self._invalidate_tone_preview_proxy()
+            return None
+        try:
+            with Image.open(active_src) as im:
+                proxy = im.convert("RGBA")
+                max_side = 1280
+                if max(proxy.width, proxy.height) > max_side:
+                    proxy.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                self._tone_preview_proxy = proxy
+                self._tone_preview_proxy_src = active_src
+                return proxy
+        except Exception:
+            self._invalidate_tone_preview_proxy()
+            return None
+
     def _update_live_tone_preview(self):
         active_src = self.edited_image or self.current_image
-        if not active_src or not Path(active_src).exists():
+        proxy = self._get_tone_preview_proxy(active_src)
+        if proxy is None:
             return
-        with Image.open(active_src) as im:
-            adjusted = apply_tone_adjustments(
-                im,
-                exposure=self.tone_sliders["exposure"][0].value() / 100.0,
-                contrast=self.tone_sliders["contrast"][0].value() / 100.0,
-                highlights=self.tone_sliders["highlights"][0].value() / 100.0,
-                shadows=self.tone_sliders["shadows"][0].value() / 100.0,
-                whites=self.tone_sliders["whites"][0].value() / 100.0,
-                blacks=self.tone_sliders["blacks"][0].value() / 100.0,
-                warmth=self.tone_sliders["warmth"][0].value() / 100.0,
-                tint=self.tone_sliders["tint"][0].value() / 100.0,
-                vibrance=self.tone_sliders["vibrance"][0].value() / 100.0,
-                saturation=self.tone_sliders["saturation"][0].value() / 100.0,
-                clarity=self.tone_sliders["clarity"][0].value() / 100.0,
-                sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
-                vignette=self.tone_sliders["vignette"][0].value() / 100.0,
-                filter_name=self.active_filter,
-                filter_intensity=self.filter_intensity_slider.value() / 100.0,
-            )
+        adjusted = apply_tone_adjustments(
+            proxy,
+            exposure=self.tone_sliders["exposure"][0].value() / 100.0,
+            contrast=self.tone_sliders["contrast"][0].value() / 100.0,
+            highlights=self.tone_sliders["highlights"][0].value() / 100.0,
+            shadows=self.tone_sliders["shadows"][0].value() / 100.0,
+            whites=self.tone_sliders["whites"][0].value() / 100.0,
+            blacks=self.tone_sliders["blacks"][0].value() / 100.0,
+            warmth=self.tone_sliders["warmth"][0].value() / 100.0,
+            tint=self.tone_sliders["tint"][0].value() / 100.0,
+            vibrance=self.tone_sliders["vibrance"][0].value() / 100.0,
+            saturation=self.tone_sliders["saturation"][0].value() / 100.0,
+            clarity=self.tone_sliders["clarity"][0].value() / 100.0,
+            sharpness=self.tone_sliders["sharpness"][0].value() / 100.0,
+            vignette=self.tone_sliders["vignette"][0].value() / 100.0,
+            filter_name=self.active_filter,
+            filter_intensity=self.filter_intensity_slider.value() / 100.0,
+        )
         self.viewport.set_live_preview_pixmap(pil_rgba_to_qpixmap(adjusted))
 
     def _reset_filter_only(self):
@@ -4599,6 +5068,7 @@ class ImikeepWindow(QMainWindow):
                 filter_intensity=self.filter_intensity_slider.value() / 100.0,
             )
         adjusted.save(out_path, "PNG")
+        self._invalidate_tone_preview_proxy()
         self._reset_tone_sliders(silent=True)
         self.edited_image = out_path
         self.subject_source_image = out_path
@@ -4663,7 +5133,8 @@ class ImikeepWindow(QMainWindow):
             f"Download missing files for this model to your PC?\n\n"
             f"- Model: {selected_model['name']}\n"
             f"- Full Package Size: {selected_model['size']}{missing_txt}\n"
-            f"- Folder: {MODELS_DIR} ({free_gb} GB free)",
+            f"- Model Folder: {model_storage_dir(selected_model)}\n"
+            f"- Models Root: {MODELS_DIR} ({free_gb} GB free)",
             QMessageBox.Yes | QMessageBox.No
         )
         if reply != QMessageBox.Yes:
@@ -4751,10 +5222,12 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Copied image to clipboard")
 
     def load_image_path(self, path: str):
+        self._invalidate_tone_preview_proxy()
         self.current_image = path
         self.edited_image = None
         self.subject_source_image = path
         self.cutout_rgba_path = None
+        self._get_tone_preview_proxy(path)
         self.history = [path]
         self.history_idx = 0
         self.viewport.reset_view()
@@ -4778,14 +5251,15 @@ class ImikeepWindow(QMainWindow):
             self.footer_res_lbl.setText(f"Resolution: {im.width} x {im.height} px ({im.mode})")
 
     def clear_canvas(self):
+        self._invalidate_tone_preview_proxy()
+        cleared_src = self.current_image
         self.current_image = None
         self.edited_image = None
         self.subject_source_image = None
         self.cutout_rgba_path = None
         self.history.clear()
         self.history_idx = -1
-        self.brush_restore_btn.setChecked(False); self.brush_erase_btn.setChecked(False)
-        self.viewport.set_brush_mode("off")
+        self._set_mask_brush_mode("off")
         self.viewport.clear_scribble_mask()
         self.viewport.cancel_crop_mode()
         self._reset_tone_sliders(silent=True)
@@ -4796,6 +5270,9 @@ class ImikeepWindow(QMainWindow):
         self.viewport.dock_crop_btn.setEnabled(False)
         self.viewport.dock_ar_combo.setEnabled(True)
         self._refresh_filter_previews()
+        if cleared_src:
+            self.ai_generation_history = [x for x in self.ai_generation_history if x.get("source") != cleared_src]
+            save_config({"ai_generation_history": self.ai_generation_history})
         self._refresh_ai_generation_history()
         self._update_resolution_footer(None)
         self.on_progress(0, "Idle", "Canvas cleared. Ready for Text-to-Image or a new photo.")
@@ -4815,6 +5292,7 @@ class ImikeepWindow(QMainWindow):
         if self._is_busy:
             return
         if self.history_idx > 0:
+            self._invalidate_tone_preview_proxy()
             self.history_idx -= 1
             step_path = self.history[self.history_idx]
             self.edited_image = step_path if self.history_idx > 0 else None
@@ -4830,6 +5308,7 @@ class ImikeepWindow(QMainWindow):
         if self._is_busy:
             return
         if 0 <= self.history_idx < len(self.history) - 1:
+            self._invalidate_tone_preview_proxy()
             self.history_idx += 1
             step_path = self.history[self.history_idx]
             self.edited_image = step_path
@@ -4964,6 +5443,7 @@ class ImikeepWindow(QMainWindow):
             return
         generation_source = self._pending_generation_source
         self._pending_generation_source = None
+        self._invalidate_tone_preview_proxy()
 
         if not self.current_image:
             self.current_image = out_path
@@ -5033,7 +5513,15 @@ class ImikeepWindow(QMainWindow):
             self.worker.cancel()
             self.worker.wait(1500)
         if self.delete_cache_cb.isChecked() and MODELS_DIR.exists():
-            shutil.rmtree(MODELS_DIR, ignore_errors=True)
+            # Each model owns its own directory, including its local Hugging Face cache.
+            # Remove those directories independently; preserve shared app assets such as u2netp.onnx.
+            for model in MODELS_CATALOG:
+                model_dir = model_storage_dir(model)
+                try:
+                    if model_dir.exists() and model_dir.resolve().parent == MODELS_DIR.resolve():
+                        shutil.rmtree(model_dir, ignore_errors=True)
+                except Exception:
+                    pass
         if SESSION_DIR.exists():
             shutil.rmtree(SESSION_DIR, ignore_errors=True)
         event.accept()
