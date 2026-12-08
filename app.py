@@ -1957,12 +1957,27 @@ def is_face_detector_available() -> bool:
     return False
 
 
-def build_face_protection_mask(original: Image.Image, max_detection_side: int = 768) -> np.ndarray | None:
+_HAIR_EDIT_RE = re.compile(
+    r"\b(hair|hairstyle|haircut|hairline|bangs|fringe|curly|wavy|straighten|"
+    r"braid|braids|ponytail|bun|bob|fade|buzz|bald|mullet|afro|dreads|"
+    r"blonde|brunette|redhead|ginger|dye|dyed|highlights|beard|mustache|moustache)\b",
+    re.IGNORECASE,
+)
+
+
+def _prompt_targets_hair(prompt: str) -> bool:
+    return bool(prompt and _HAIR_EDIT_RE.search(prompt))
+
+
+def build_face_protection_mask(
+    original: Image.Image,
+    max_detection_side: int = 768,
+    include_hair: bool = True,
+) -> np.ndarray | None:
     """
-    Returns a uint8 mask (H, W) where 255 = protected face region, 0 = editable background/body.
-    Detection runs on a bounded preview for predictable CPU time, then the mask is
-    scaled back to the original image dimensions. Returns None if no face is detected
-    or if no face detector backend is available in the current OpenCV/MediaPipe build.
+    Returns a uint8 mask (H, W) where 255 = protected identity region, 0 = editable region.
+    When include_hair is True, fuses face detection with U2-NetP foreground segmentation above
+    the chin so hair, ears, and head silhouette stay protected while clothing remains editable.
     """
     try:
         src_rgb_full = np.asarray(original.convert("RGB"))
@@ -1976,7 +1991,22 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
             src_rgb = src_rgb_full
         h, w = src_rgb.shape[:2]
         mask = np.zeros((h, w), dtype=np.uint8)
+        detected_boxes: list[tuple[int, int, int, int]] = []
         detected = False
+
+        def _draw_face_box(bx: int, by: int, bfw: int, bfh: int):
+            if bfw <= 8 or bfh <= 8:
+                return False
+            detected_boxes.append((bx, by, bfw, bfh))
+            if include_hair:
+                cx, cy = bx + bfw // 2, by + int(bfh * 0.48)
+                rx, ry = int(bfw * 0.52), int(bfh * 0.56)
+            else:
+                # Tighter inner-face oval leaves forehead hairline and temples free for hair edits.
+                cx, cy = bx + bfw // 2, by + int(bfh * 0.53)
+                rx, ry = int(bfw * 0.44), int(bfh * 0.48)
+            cv2.ellipse(mask, (cx, cy), (max(4, rx), max(4, ry)), 0, 0, 360, 255, -1)
+            return True
 
         try:
             import mediapipe as mp
@@ -1998,8 +2028,13 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
                             [[int(face.landmark[i].x * w), int(face.landmark[i].y * h)] for i in oval],
                             dtype=np.int32
                         )
-                        cv2.fillPoly(mask, [pts], 255)
-                    detected = bool(np.any(mask))
+                        x0, y0, bw, bh = cv2.boundingRect(pts)
+                        if include_hair:
+                            cv2.fillPoly(mask, [pts], 255)
+                            detected_boxes.append((x0, y0, bw, bh))
+                            detected = True
+                        else:
+                            detected = _draw_face_box(x0, y0, bw, bh) or detected
 
             if not detected and sols is not None and hasattr(sols, "face_detection"):
                 with sols.face_detection.FaceDetection(
@@ -2009,14 +2044,10 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
                 if getattr(fd_res, "detections", None):
                     for det in fd_res.detections:
                         bbox = det.location_data.relative_bounding_box
-                        x = int(bbox.xmin * w)
-                        y = int(bbox.ymin * h)
-                        fw = int(bbox.width * w)
-                        fh = int(bbox.height * h)
-                        if fw > 8 and fh > 8:
-                            cx, cy = x + fw // 2, y + int(fh * 0.50)
-                            cv2.ellipse(mask, (cx, cy), (int(fw * 0.56), int(fh * 0.68)), 0, 0, 360, 255, -1)
-                            detected = True
+                        detected = _draw_face_box(
+                            int(bbox.xmin * w), int(bbox.ymin * h),
+                            int(bbox.width * w), int(bbox.height * h),
+                        ) or detected
         except Exception:
             detected = bool(np.any(mask))
 
@@ -2029,11 +2060,9 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
                     _, faces_yn = yn.detect(bgr)
                     if faces_yn is not None:
                         for row in faces_yn:
-                            x, y, fw, fh = int(row[0]), int(row[1]), int(row[2]), int(row[3])
-                            if fw > 8 and fh > 8:
-                                cx, cy = x + fw // 2, y + int(fh * 0.48)
-                                cv2.ellipse(mask, (cx, cy), (int(fw * 0.54), int(fh * 0.60)), 0, 0, 360, 255, -1)
-                                detected = True
+                            detected = _draw_face_box(
+                                int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                            ) or detected
             except Exception:
                 detected = bool(np.any(mask))
 
@@ -2051,9 +2080,7 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
                             continue
                         faces = detector.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=4, minSize=(24, 24))
                         for (x, y, fw, fh) in faces:
-                            cx, cy = x + fw // 2, y + int(fh * 0.52)
-                            cv2.ellipse(mask, (cx, cy), (int(fw * 0.58), int(fh * 0.72)), 0, 0, 360, 255, -1)
-                            detected = True
+                            detected = _draw_face_box(int(x), int(y), int(fw), int(fh)) or detected
                         if detected:
                             break
                 except Exception:
@@ -2061,6 +2088,26 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
 
         if not detected:
             return None
+
+        if include_hair and detected_boxes and SEGMENTATION_ENGINE.u2netp.is_available():
+            try:
+                fg_alpha = SEGMENTATION_ENGINE.u2netp.predict_alpha(src_rgb)
+                fg_bin = (fg_alpha >= 0.42).astype(np.uint8) * 255
+                hair_mask = np.zeros((h, w), dtype=np.uint8)
+                for (bx, by, bfw, bfh) in detected_boxes:
+                    hx1 = max(0, int(bx - bfw * 0.70))
+                    hx2 = min(w, int(bx + bfw * 1.70))
+                    hy1 = max(0, int(by - bfh * 0.85))
+                    # Stop at chin level so neck/collar/shoulders remain editable for outfit changes.
+                    hy2 = min(h, int(by + bfh * 1.02))
+                    if hx2 > hx1 and hy2 > hy1:
+                        hair_mask[hy1:hy2, hx1:hx2] = np.maximum(
+                            hair_mask[hy1:hy2, hx1:hx2],
+                            fg_bin[hy1:hy2, hx1:hx2],
+                        )
+                mask = np.maximum(mask, hair_mask)
+            except Exception:
+                pass
 
         pad_k = max(5, (min(w, h) // 90) | 1)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_k, pad_k))
@@ -2133,6 +2180,7 @@ class EditWorker(QThread):
         crop_box: tuple[int, int, int, int] | None = None,
         fill_transparent: bool = False,
         face_lock: bool = True,
+        face_lock_mode: str | None = None,
     ):
         super().__init__()
         self.image_path = image_path
@@ -2146,7 +2194,11 @@ class EditWorker(QThread):
         self.cutout_rgba_path = cutout_rgba_path
         self.crop_box = crop_box
         self.fill_transparent = fill_transparent
-        self.face_lock = bool(face_lock)
+        if face_lock_mode in ("face_hair", "face_only", "off"):
+            self.face_lock_mode = face_lock_mode
+        else:
+            self.face_lock_mode = "face_hair" if face_lock else "off"
+        self.face_lock = self.face_lock_mode != "off"
         self._proc = None
         self._cancelled = False
 
@@ -2296,7 +2348,17 @@ class EditWorker(QThread):
         is_fast_distilled = ("lightning" in mid) or ("z-image" in mid) or ("klein" in mid)
         # Only dedicated reference-edit models use -r; Flux/Z-Image/SD use -i + --strength (+ --mask) so edits anchor to the input pixels.
         is_ref_editor = ("qwen-image-edit" in mid) and self.quick_tool != "crop"
-        eff_strength = 1.0 if self.quick_tool == "crop" else max(0.25, min(0.95, float(self.strength)))
+        if self.quick_tool == "crop":
+            eff_strength = 1.0
+        else:
+            raw_s = max(0.20, min(0.95, float(self.strength)))
+            if is_modern_dit:
+                # Calibrate Flow DiT img2img strength so unlocked edits preserve photo structure instead of regenerating from noise.
+                eff_strength = 0.22 + ((raw_s - 0.20) / 0.75) * 0.46
+                if mask_img_path and Path(mask_img_path).exists():
+                    eff_strength = min(0.78, eff_strength + 0.10)
+            else:
+                eff_strength = max(0.25, min(0.92, raw_s))
         uses_img2img_strength = bool(ref_img_path) and not is_ref_editor
 
         if is_modern_dit:
@@ -2554,22 +2616,32 @@ class EditWorker(QThread):
                     self.finished.emit("", "")
                     return
 
-                if self.face_lock:
+                effective_lock_mode = self.face_lock_mode
+                if effective_lock_mode == "face_hair" and _prompt_targets_hair(self.prompt):
+                    effective_lock_mode = "face_only"
+                    self.progress.emit(21, "Face Protection", "Hair edit detected: locking inner face only so hairstyle can change...")
+
+                if effective_lock_mode != "off":
                     try:
                         if not is_face_detector_available():
                             self.progress.emit(21, "Face Protection", "Preparing local face detector...")
                             _ensure_yunet_model_path()
                         if is_face_detector_available():
-                            self.progress.emit(21, "Face Protection", "Detecting faces on a reduced preview...")
-                            f_mask = build_face_protection_mask(orig, max_detection_side=768)
+                            self.progress.emit(21, "Face Protection", "Detecting face & hair identity region...")
+                            f_mask = build_face_protection_mask(
+                                orig,
+                                max_detection_side=768,
+                                include_hair=(effective_lock_mode == "face_hair"),
+                            )
                             if f_mask is not None:
-                                # 0 = locked face, 255 = editable region for sd-cli --mask
+                                # 0 = locked face/hair, 255 = editable region for sd-cli --mask
                                 inv_mask = Image.fromarray(255 - f_mask, mode="L").resize(
                                     (infer_w, infer_h), Image.Resampling.NEAREST
                                 )
                                 face_mask_path = str((SESSION_DIR / f"facemask_{ts}.png").resolve())
                                 inv_mask.save(face_mask_path, "PNG", compress_level=1)
-                                self.progress.emit(23, "Face Protection", "Face detected. Mask and identity lock armed...")
+                                lock_label = "Face + hair" if effective_lock_mode == "face_hair" else "Inner face"
+                                self.progress.emit(23, "Face Protection", f"{lock_label} detected. Mask and identity lock armed...")
                             else:
                                 self.progress.emit(23, "Face Protection", "No face detected. Continuing full-frame edit...")
                         else:
@@ -3980,6 +4052,15 @@ class ImikeepWindow(QMainWindow):
         self.strength_slider.setValue(saved_strength)
         self._on_strength_changed(saved_strength)
 
+        saved_lock_mode = _CFG.get("face_lock_mode")
+        if saved_lock_mode not in ("face_hair", "face_only", "off"):
+            saved_lock_mode = "face_hair" if bool(_CFG.get("face_lock", True)) else "off"
+        idx_lock = self.face_lock_combo.findData(saved_lock_mode)
+        if idx_lock >= 0:
+            self.face_lock_combo.blockSignals(True)
+            self.face_lock_combo.setCurrentIndex(idx_lock)
+            self.face_lock_combo.blockSignals(False)
+
         self.delete_cache_cb.setChecked(bool(_CFG.get("delete_cache_on_exit", False)))
 
     def _build_ai_studio_page(self) -> QWidget:
@@ -4025,11 +4106,22 @@ class ImikeepWindow(QMainWindow):
         self.strength_slider.valueChanged.connect(self._on_strength_changed)
         lay.addWidget(self.strength_slider)
 
-        self.face_lock_cb = QCheckBox("Lock facial features (recommended)")
-        self.face_lock_cb.setChecked(bool(_CFG.get("face_lock", True)))
-        self.face_lock_cb.setToolTip("Restore detected facial pixels from the original image; the protected face itself will not be edited.")
-        self.face_lock_cb.toggled.connect(lambda checked: save_config({"face_lock": bool(checked)}))
-        lay.addWidget(self.face_lock_cb)
+        lock_row = QHBoxLayout()
+        lock_lbl = QLabel("Identity Lock:")
+        self.face_lock_combo = QComboBox()
+        self.face_lock_combo.addItem("Face + Hair (Recommended)", "face_hair")
+        self.face_lock_combo.addItem("Face Only (Allow Hair Edit)", "face_only")
+        self.face_lock_combo.addItem("Off (Full Frame Edit)", "off")
+        self.face_lock_combo.setToolTip(
+            "Face + Hair locks your face and hair (auto-relaxes to Face Only when your prompt edits hair); "
+            "Off edits the whole frame using Edit Strength."
+        )
+        self.face_lock_combo.currentIndexChanged.connect(
+            lambda _i: save_config({"face_lock_mode": self.face_lock_combo.currentData()})
+        )
+        lock_row.addWidget(lock_lbl)
+        lock_row.addWidget(self.face_lock_combo, stretch=1)
+        lay.addLayout(lock_row)
 
         self.quick_hdr = QLabel("1-Click Local Studio Tools")
         self.quick_hdr.setFont(QFont("Segoe UI", 11, QFont.Bold))
@@ -5415,7 +5507,8 @@ class ImikeepWindow(QMainWindow):
             cutout_rgba_path=cutout_rgba_path,
             crop_box=crop_box,
             fill_transparent=fill_transparent,
-            face_lock=self.face_lock_cb.isChecked(),
+            face_lock=(self.face_lock_combo.currentData() != "off"),
+            face_lock_mode=self.face_lock_combo.currentData(),
         )
         self.worker = w
         self._retired_workers.append(w)
@@ -5506,6 +5599,7 @@ class ImikeepWindow(QMainWindow):
             "edit_strength": self.strength_slider.value(),
             "output_size": self.viewport.dock_ar_combo.currentText(),
             "selected_model_id": MODELS_CATALOG[self.model_combo.currentIndex()]["id"],
+            "face_lock_mode": self.face_lock_combo.currentData(),
             "delete_cache_on_exit": self.delete_cache_cb.isChecked(),
         })
         if self.dl_worker and self.dl_worker.isRunning():
