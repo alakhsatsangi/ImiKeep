@@ -34,7 +34,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QDialog, QDialogButtonBox,
     QLabel, QPushButton, QComboBox, QCheckBox, QSlider,
-    QFileDialog, QProgressBar, QFrame, QMessageBox, QSizePolicy,
+    QFileDialog, QProgressBar, QFrame, QMessageBox, QSizePolicy, QColorDialog, QLineEdit,
     QGraphicsOpacityEffect, QStackedWidget, QButtonGroup,
     QScrollArea, QPlainTextEdit, QGridLayout, QToolButton, QListWidget, QListWidgetItem
 )
@@ -221,7 +221,7 @@ MODELS_CATALOG = [
         "simple_name": "Instruction Edit AI (24 GB+ RAM - ~6.8 GB)",
         "name": "Qwen-Image-Edit Q4_K_M (24 GB+ RAM - ~6.8 GB)",
         "repo": "unsloth/Qwen-Image-Edit-2509-GGUF",
-        "size": "~6.8 GB",
+        "size": "~8.2 GB",
         "license": "Apache 2.0",
         "desc": "Dedicated instruction-following photo editor for object, outfit, and scene edits.",
         "files": [
@@ -241,7 +241,13 @@ MODELS_CATALOG = [
                 "role": "llm",
                 "repo": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
                 "filename": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-                "match_tokens": ["qwen2.5-vl", ".gguf"],
+                "match_tokens": ["Qwen2.5-VL-7B-Instruct-Q4_K_M", ".gguf"],
+            },
+            {
+                "role": "llm_vision",
+                "repo": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+                "filename": "mmproj-F16.gguf",
+                "match_tokens": ["mmproj-F16", ".gguf"],
             },
         ]
     },
@@ -1551,53 +1557,34 @@ class FilterCardButton(QToolButton):
         self.setText(label_text)
         self.setCheckable(True)
         self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        self.setIconSize(QSize(162, 102))
-        self.setFixedSize(174, 134)
+        self.setIconSize(QSize(154, 94))
+        self.setFixedSize(164, 126)
         self.setCursor(Qt.PointingHandCursor)
         self.apply_theme("dark")
 
-    def apply_theme(self, theme: str):
+    def apply_theme(self, theme: str, accent: str = "#4778F5"):
+        accent_q = QColor(accent)
+        accent_hover = accent_q.lighter(112).name()
+        accent_soft = accent_q.lighter(185).name()
         if theme == "white":
-            self.setStyleSheet("""
-                QToolButton {
-                    background-color: #f1f5f9;
-                    color: #1e293b;
-                    border: 1.5px solid #cbd5e1;
-                    border-radius: 10px;
-                    padding: 5px 4px 4px 4px;
-                    font-size: 11px;
-                    font-weight: 600;
-                }
-                QToolButton:hover {
-                    border: 1.5px solid #4f46e5;
-                    color: #0f172a;
-                }
-                QToolButton:checked {
-                    background-color: #e0e7ff;
-                    border: 2px solid #4f46e5;
-                    color: #1e1b4b;
-                }
+            self.setStyleSheet(f"""
+                QToolButton {{
+                    background: #FFFFFF; color: #253247;
+                    border: 1px solid #E0E5ED; border-radius: 11px;
+                    padding: 6px; font-size: 10px; font-weight: 600;
+                }}
+                QToolButton:hover {{ border: 1px solid {accent}; background: #F7F9FF; }}
+                QToolButton:checked {{ border: 2px solid {accent}; background: {accent_soft}; color: #244DAA; }}
             """)
         else:
-            self.setStyleSheet("""
-                QToolButton {
-                    background-color: #191e2b;
-                    color: #cbd5e1;
-                    border: 1.5px solid #2e374d;
-                    border-radius: 10px;
-                    padding: 5px 4px 4px 4px;
-                    font-size: 11px;
-                    font-weight: 600;
-                }
-                QToolButton:hover {
-                    border: 1.5px solid #818cf8;
-                    color: #ffffff;
-                }
-                QToolButton:checked {
-                    background-color: #1e2438;
-                    border: 2px solid #6366f1;
-                    color: #ffffff;
-                }
+            self.setStyleSheet(f"""
+                QToolButton {{
+                    background: #1C2430; color: #DCE5F1;
+                    border: 1px solid #303C4D; border-radius: 11px;
+                    padding: 6px; font-size: 10px; font-weight: 600;
+                }}
+                QToolButton:hover {{ border: 1px solid {accent_hover}; background: #222E3D; }}
+                QToolButton:checked {{ border: 2px solid {accent}; background: #243451; color: #FFFFFF; }}
             """)
 
 
@@ -1607,7 +1594,7 @@ class WrappingPromptEdit(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWordWrapMode(self.wordWrapMode().WrapAtWordBoundaryOrAnywhere)
-        self.setPlaceholderText("Enter a prompt to edit photo or generate locally...")
+        self.setPlaceholderText("Describe the change you want to make to this photo…")
         self.setFixedHeight(58)
 
     def keyPressEvent(self, event):
@@ -2210,7 +2197,7 @@ class EditWorker(QThread):
             except Exception:
                 pass
 
-    def _prepare_inference_image(self, source_image: Image.Image, ts: int, max_side: int = 512) -> tuple[str, int, int]:
+    def _prepare_inference_image(self, source_image: Image.Image, ts: int, max_side: int = 640) -> tuple[str, int, int]:
         """Prepare a bounded inference copy from an already-decoded source image."""
         rgb = source_image.convert("RGB")
         w, h = rgb.size
@@ -2347,7 +2334,10 @@ class EditWorker(QThread):
         is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid) or ("sd35" in mid)
         is_fast_distilled = ("lightning" in mid) or ("z-image" in mid) or ("klein" in mid)
         # Only dedicated reference-edit models use -r; Flux/Z-Image/SD use -i + --strength (+ --mask) so edits anchor to the input pixels.
-        is_ref_editor = ("qwen-image-edit" in mid) and self.quick_tool != "crop"
+        is_ref_editor = (
+            ("qwen-image-edit" in mid or "flux2-klein" in mid)
+            and self.quick_tool != "crop"
+        )
         if self.quick_tool == "crop":
             eff_strength = 1.0
         else:
@@ -2367,6 +2357,8 @@ class EditWorker(QThread):
                 cmd += ["--vae", str(Path(paths["vae"]).resolve())]
             if "llm" in paths and Path(paths["llm"]).exists():
                 cmd += ["--llm", str(Path(paths["llm"]).resolve())]
+            if "llm_vision" in paths and Path(paths["llm_vision"]).exists():
+                cmd += ["--llm_vision", str(Path(paths["llm_vision"]).resolve())]
         else:
             cmd = [str(sd_exe), "-m", str(Path(paths["diffusion"]).resolve())]
 
@@ -2379,8 +2371,36 @@ class EditWorker(QThread):
                     cmd += ["--mask", mask_img_path]
 
         effective_prompt = self.prompt
-        if is_ref_editor and ref_img_path and self.face_lock:
-            effective_prompt = f"Keep the exact same person, face, and facial structure from the reference image; {self.prompt}"
+        if is_ref_editor and ref_img_path:
+            edit_instruction = (
+                "Edit Picture 1. Apply the requested change to the existing photograph, "
+                "not a new scene. Keep the same person and preserve their identity, facial "
+                "proportions, eyes, nose, mouth, expression, skin texture, head size, pose, "
+                "camera angle and natural lighting. Keep every unmentioned object and region "
+                "visually consistent with the source. Make the requested change look naturally "
+                "photographed in the original scene; do not paste, duplicate or overlay facial "
+                "pixels. "
+            )
+            effective_prompt = (edit_instruction if self.face_lock else "Edit Picture 1. ") + self.prompt
+            color_terms = re.findall(
+                r"\b(?:royal blue|sky blue|black|white|navy|blue|red|maroon|burgundy|green|olive|emerald|purple|lavender|pink|rose|yellow|mustard|orange|brown|tan|beige|cream|ivory|grey|gray|charcoal|silver|gold|teal|cyan|magenta)\b",
+                self.prompt,
+                flags=re.IGNORECASE,
+            )
+            if color_terms:
+                requested_color = ", ".join(dict.fromkeys(x.lower() for x in color_terms))
+                effective_prompt = (
+                    f"Mandatory colour instruction: use exactly the requested colour "
+                    f"({requested_color}) on the specified item. Do not substitute a nearby "
+                    f"shade or recolour unrelated objects. "
+                ) + effective_prompt
+
+        if "qwen-image-edit" in mid:
+            cfg_scale = "2.5"
+        elif "flux2-klein" in mid:
+            cfg_scale = "1.0"
+        else:
+            cfg_scale = "1.0" if is_modern_dit else "5.5"
 
         if "z-image" in mid:
             step_count = max(8, min(14, int(round(8.0 / eff_strength)))) if uses_img2img_strength else 8
@@ -2391,7 +2411,7 @@ class EditWorker(QThread):
 
         cmd += [
             "-p", effective_prompt,
-            "--cfg-scale", "1.0" if is_modern_dit else "5.5",
+            "--cfg-scale", cfg_scale,
             "--sampling-method", "euler",
             "--steps", str(step_count),
             "-W", str(w),
@@ -2402,6 +2422,8 @@ class EditWorker(QThread):
             "--offload-to-cpu",
             "-o", out_path,
         ]
+        if "qwen-image-edit" in mid:
+            cmd += ["--flow-shift", "3"]
         return cmd
     
     def run(self):
@@ -2608,15 +2630,17 @@ class EditWorker(QThread):
             phase_done = "Complete"
 
             if sd_exe is not None and installed_ok and paths:
-                self.progress.emit(17, "Preparing Image", f"Source loaded ({orig.width}x{orig.height}). Creating 512px inference copy...")
-                temp_input_path, infer_w, infer_h = self._prepare_inference_image(orig, ts, max_side=512)
+                self.progress.emit(17, "Preparing Image", f"Source loaded ({orig.width}x{orig.height}). Creating a balanced inference copy...")
+                temp_input_path, infer_w, infer_h = self._prepare_inference_image(orig, ts, max_side=640)
                 self.progress.emit(20, "Preparing Image", f"Inference image ready ({infer_w}x{infer_h}).")
                 if self._cancelled:
                     self.progress.emit(0, "Cancelled", "Edit cancelled during image preparation.")
                     self.finished.emit("", "")
                     return
 
-                effective_lock_mode = self.face_lock_mode
+                model_id_lower = str(self.model_info.get("id", "")).lower()
+                uses_reference_edit = ("qwen-image-edit" in model_id_lower or "flux2-klein" in model_id_lower)
+                effective_lock_mode = "off" if uses_reference_edit else self.face_lock_mode
                 if effective_lock_mode == "face_hair" and _prompt_targets_hair(self.prompt):
                     effective_lock_mode = "face_only"
                     self.progress.emit(21, "Face Protection", "Hair edit detected: locking inner face only so hairstyle can change...")
@@ -2675,23 +2699,28 @@ class EditWorker(QThread):
                     with Image.open(out_path) as ed_im:
                         edited = ed_im.convert("RGBA").resize(out_size, Image.Resampling.LANCZOS)
                 else:
-                    edited = self._instant_local_edit(orig)
-                    phase_done = "Instant Fallback"
-                    status_note = f"Diffusion notice ({detail}); applied Instant Local Mode."
+                    self.progress.emit(
+                        0, "Edit not completed",
+                        f"The local AI engine could not finish this edit ({detail}). Your original photo is unchanged."
+                    )
+                    self.finished.emit("", "")
+                    return
             else:
-                self.progress.emit(55, "Instant Edit", "Applying Instant Local Mode...")
-                edited = self._instant_local_edit(orig)
-                phase_done = "Instant Mode"
                 if missing_files:
-                    status_note = f"Applied Instant Local Mode (Missing: {', '.join(missing_files)} in Settings)."
+                    reason = f"Required model files are missing: {', '.join(missing_files)}. Open Settings to install them."
                 elif paths and sd_exe is None:
-                    status_note = "Applied Instant Local Mode. Place win-x64 sd-cli.exe/sd.exe in bin/ for Diffusion."
+                    reason = "The local AI engine is missing. Add sd-cli.exe to the app's bin folder."
+                else:
+                    reason = "Choose and install a local photo-editing model in Settings."
+                self.progress.emit(0, "AI model needed", reason + " Your original photo is unchanged.")
+                self.finished.emit("", "")
+                return
 
             if out_size != edited.size:
                 edited = edited.resize(out_size, Image.Resampling.LANCZOS)
-            if self.face_lock and self.image_path and f_mask is not None:
-                self.progress.emit(92, "Protecting Identity", "Restoring detected source-face pixels to preserve facial geometry...")
-                edited = preserve_detected_face_pixels(orig, edited, face_mask=f_mask, edit_strength=self.strength)
+            # Never paste source-face pixels over the AI result. Identity should be
+            # maintained by reference conditioning, not a second face composite.
+            # For img2img models, the face protection mask remains an engine input.
             edited.save(out_path, "PNG")
             del orig, edited
             gc.collect()
@@ -3805,6 +3834,9 @@ class ImikeepWindow(QMainWindow):
 
         self.theme_mode = _CFG.get("theme", "dark") if _CFG.get("theme") in ("dark", "white") else "dark"
         self.simple_mode = bool(_CFG.get("simple_mode", False))
+        self.accent_color = str(_CFG.get("accent_color", "#4778F5"))
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", self.accent_color):
+            self.accent_color = "#4778F5"
         self.current_image: str | None = None
         self.edited_image: str | None = None
         self.subject_source_image: str | None = None
@@ -3845,6 +3877,7 @@ class ImikeepWindow(QMainWindow):
 
         self.top_header = QFrame()
         self.top_header.setObjectName("CardPanel")
+        self.top_header.setFixedHeight(62)
         th_lay = QHBoxLayout(self.top_header)
         th_lay.setContentsMargins(14, 8, 14, 8)
         th_lay.setSpacing(10)
@@ -3852,10 +3885,10 @@ class ImikeepWindow(QMainWindow):
         logo_lbl = QLabel()
         logo_lbl.setPixmap(create_imikeep_icon(30).pixmap(30, 30))
 
-        self.brand_lbl = QLabel("Imikeep Studio")
-        self.brand_lbl.setFont(QFont("Segoe UI", 14, QFont.Bold))
+        self.brand_lbl = QLabel("IMIKEEP  /  PHOTO WORKSPACE")
+        self.brand_lbl.setFont(QFont("Segoe UI", 15, QFont.Bold))
 
-        self.privacy_pill = QLabel("100% Local Offline Processing")
+        self.privacy_pill = QLabel("PRIVATE BY DESIGN  ·  LOCAL PROCESSING")
 
         self.save_top_btn = QPushButton("Export Photo")
         self.save_top_btn.setCursor(Qt.PointingHandCursor)
@@ -3873,10 +3906,10 @@ class ImikeepWindow(QMainWindow):
 
         self.tool_rail = QFrame()
         self.tool_rail.setObjectName("CardPanel")
-        self.tool_rail.setFixedWidth(108)
+        self.tool_rail.setFixedWidth(136)
         rail_lay = QVBoxLayout(self.tool_rail)
-        rail_lay.setContentsMargins(8, 12, 8, 12)
-        rail_lay.setSpacing(8)
+        rail_lay.setContentsMargins(8, 14, 8, 14)
+        rail_lay.setSpacing(6)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
@@ -3893,9 +3926,10 @@ class ImikeepWindow(QMainWindow):
             nb.setText(label_txt)
             nb.setIcon(create_ui_icon(icon_kind, "#e2e8f0", 20))
             nb.setIconSize(QSize(20, 20))
-            nb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            nb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             nb.setCheckable(True)
-            nb.setFixedSize(92, 64)
+            nb.setFixedSize(120, 44)
+            nb.setStyleSheet("QToolButton { text-align: left; padding-left: 10px; }")
             nb.setCursor(Qt.PointingHandCursor)
             self.nav_group.addButton(nb, idx)
             rail_lay.addWidget(nb)
@@ -3935,7 +3969,7 @@ class ImikeepWindow(QMainWindow):
 
         self.inspector_card = QFrame()
         self.inspector_card.setObjectName("CardPanel")
-        self.inspector_card.setFixedWidth(410)
+        self.inspector_card.setFixedWidth(392)
         insp_outer = QVBoxLayout(self.inspector_card)
         insp_outer.setContentsMargins(14, 14, 14, 14)
         insp_outer.setSpacing(10)
@@ -3951,7 +3985,7 @@ class ImikeepWindow(QMainWindow):
         self.stack_opacity = QGraphicsOpacityEffect(self.inspector_stack)
         self.inspector_stack.setGraphicsEffect(self.stack_opacity)
         self.stack_fade_anim = QPropertyAnimation(self.stack_opacity, b"opacity", self)
-        self.stack_fade_anim.setDuration(180)
+        self.stack_fade_anim.setDuration(220)
         self.stack_fade_anim.setEasingCurve(QEasingCurve.OutCubic)
 
         insp_outer.addWidget(self.inspector_stack, stretch=1)
@@ -4325,6 +4359,12 @@ class ImikeepWindow(QMainWindow):
         sub.setWordWrap(True)
         lay.addWidget(sub)
 
+        self.filter_search = QLineEdit()
+        self.filter_search.setPlaceholderText("Search filters…")
+        self.filter_search.setClearButtonEnabled(True)
+        self.filter_search.textChanged.connect(self._filter_filter_cards)
+        lay.addWidget(self.filter_search)
+
         intensity_box = QFrame()
         intensity_box.setObjectName("PromptCard")
         ib_lay = QVBoxLayout(intensity_box)
@@ -4389,6 +4429,11 @@ class ImikeepWindow(QMainWindow):
         f_btn_row.addWidget(self.commit_filter_btn, stretch=2)
         lay.addLayout(f_btn_row)
         return page
+
+    def _filter_filter_cards(self, query: str):
+        query = (query or "").strip().casefold()
+        for name, card in self.filter_thumbs.items():
+            card.setVisible(not query or query in name.casefold())
 
     def _build_cutout_crop_page(self) -> QWidget:
         page = QWidget()
@@ -4609,6 +4654,16 @@ class ImikeepWindow(QMainWindow):
         theme_row.addWidget(self.theme_white_btn)
         ui_lay.addLayout(theme_row)
 
+        accent_row = QHBoxLayout()
+        accent_lbl = QLabel("Accent colour:")
+        self.accent_btn = QPushButton("Choose colour")
+        self.accent_btn.setCursor(Qt.PointingHandCursor)
+        self.accent_btn.clicked.connect(self.choose_accent_color)
+        accent_row.addWidget(accent_lbl)
+        accent_row.addStretch()
+        accent_row.addWidget(self.accent_btn)
+        ui_lay.addLayout(accent_row)
+
         mode_row = QHBoxLayout()
         mode_lbl = QLabel("Control Labels:")
         self.mode_toggle_btn = QPushButton("Pro Mode")
@@ -4714,6 +4769,14 @@ class ImikeepWindow(QMainWindow):
         save_config({"selected_model_id": m["id"]})
         self.update_model_info()
 
+    def choose_accent_color(self):
+        chosen = QColorDialog.getColor(QColor(self.accent_color), self, "Choose Imikeep accent colour")
+        if chosen.isValid():
+            self.accent_color = chosen.name().upper()
+            save_config({"accent_color": self.accent_color})
+            self.apply_theme()
+            self.toast.show_message("Accent colour updated")
+
     def set_theme(self, mode: str):
         self.theme_mode = "white" if mode == "white" else "dark"
         save_config({"theme": self.theme_mode})
@@ -4722,129 +4785,118 @@ class ImikeepWindow(QMainWindow):
         self.apply_theme()
 
     def apply_theme(self):
+        accent = QColor(self.accent_color)
+        accent_hover = accent.lighter(112).name()
+        accent_soft = accent.lighter(185).name()
         if self.theme_mode == "white":
-            bg_win = "#f1f5f9"
-            bg_card = "#ffffff"
-            border_card = "#cbd5e1"
-            bg_input = "#f8fafc"
-            border_input = "#94a3b8"
-            text_primary = "#0f172a"
-            text_muted = "#475569"
-            badge_bg = "#e0e7ff"
-            badge_fg = "#3730a3"
-            sec_btn = "#f1f5f9"
-            sec_hover = "#e2e8f0"
-            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f46e5, stop:1 #0284c7)"
-            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #0ea5e9)"
-            accent_border = "#4f46e5"
-            nav_icon_col = "#1e293b"
+            bg_win, bg_card, border_card = "#F3F5F9", "#FFFFFF", "#E0E5ED"
+            bg_input, border_input = "#F7F9FC", "#D8DFE9"
+            text_primary, text_muted = "#202A3A", "#687589"
+            sec_btn, sec_hover = "#F4F6FA", "#E9EEF6"
+            selected_bg, selected_fg = accent_soft, accent.name()
+            nav_icon_col = "#526078"
         else:
-            bg_win = "#0b0d11"
-            bg_card = "#131720"
-            border_card = "#232938"
-            bg_input = "#191e2b"
-            border_input = "#2e374d"
-            text_primary = "#f8fafc"
-            text_muted = "#94a3b8"
-            badge_bg = "#172033"
-            badge_fg = "#93c5fd"
-            sec_btn = "#1b202e"
-            sec_hover = "#252c3f"
-            primary_grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #0ea5e9)"
-            primary_hover = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #818cf8, stop:1 #38bdf8)"
-            accent_border = "#6366f1"
-            nav_icon_col = "#e2e8f0"
+            bg_win, bg_card, border_card = "#11151C", "#191F29", "#293342"
+            bg_input, border_input = "#131A24", "#303C4D"
+            text_primary, text_muted = "#EDF2F8", "#9AA8BA"
+            sec_btn, sec_hover = "#202936", "#2A3544"
+            selected_bg, selected_fg = accent.name(), "#FFFFFF"
+            nav_icon_col = "#B7C3D3"
 
         self.setStyleSheet(f"""
-            QMainWindow {{ background-color: {bg_win}; }}
+            QMainWindow {{ background: {bg_win}; }}
+            QWidget {{ font-family: 'Segoe UI'; font-size: 10pt; }}
             QFrame#CardPanel {{
-                background-color: {bg_card};
-                border: 1px solid {border_card};
-                border-radius: 13px;
+                background: {bg_card}; border: 1px solid {border_card}; border-radius: 16px;
             }}
             QFrame#PromptCard {{
-                background-color: {bg_input};
-                border: 1px solid {border_input};
-                border-radius: 10px;
+                background: {bg_input}; border: 1px solid {border_input}; border-radius: 12px;
             }}
             QLabel {{ color: {text_primary}; border: none; background: transparent; }}
-            QCheckBox {{ color: {text_primary}; font-size: 11px; font-weight: 600; }}
+            QCheckBox {{ color: {text_primary}; spacing: 8px; font-size: 10pt; }}
             QPushButton, QToolButton {{
-                background-color: {sec_btn};
-                color: {text_primary};
-                border: 1px solid {border_input};
-                border-radius: 8px;
-                padding: 6px 10px;
-                font-size: 11px;
-                font-weight: 600;
+                background: {sec_btn}; color: {text_primary}; border: 1px solid {border_input};
+                border-radius: 9px; padding: 8px 11px; font-size: 9.5pt; font-weight: 600;
             }}
             QPushButton:hover, QToolButton:hover {{
-                background-color: {sec_hover};
-                border: 1px solid {accent_border};
+                background: {sec_hover}; border: 1px solid {accent.name()};
             }}
+            QPushButton:pressed, QToolButton:pressed {{ background: {selected_bg}; }}
             QPushButton:checked, QToolButton:checked {{
-                background: {primary_grad};
-                color: #ffffff;
-                border: 1px solid {accent_border};
+                background: {selected_bg}; color: {selected_fg}; border: 1px solid {accent.name()};
             }}
-            QPushButton:disabled {{ opacity: 0.45; }}
-            QComboBox {{
-                background-color: {bg_input};
-                color: {text_primary};
-                border: 1px solid {border_input};
-                border-radius: 8px;
-                padding: 6px 9px;
-                font-size: 11px;
-                font-weight: 600;
+            QPushButton:disabled, QToolButton:disabled {{
+                color: {text_muted}; background: {bg_input}; border-color: {border_card};
+            }}
+            QComboBox, QLineEdit, QPlainTextEdit, QListWidget {{
+                background: {bg_input}; color: {text_primary}; border: 1px solid {border_input};
+                border-radius: 9px; padding: 8px 10px;
+                selection-background-color: {accent.name()}; selection-color: #FFFFFF;
             }}
             QComboBox QAbstractItemView {{
-                background-color: {bg_card};
-                color: {text_primary};
-                selection-background-color: #4f46e5;
-                selection-color: #ffffff;
+                background: {bg_card}; color: {text_primary}; border: 1px solid {border_card};
+                selection-background-color: {accent.name()}; selection-color: #FFFFFF;
             }}
+            QScrollArea {{ border: none; background: transparent; }}
             QProgressBar {{
-                background-color: {bg_input};
-                border: 1px solid {border_input};
-                border-radius: 7px;
-                height: 14px;
-                text-align: center;
-                font-size: 10px;
-                font-weight: bold;
-                color: {text_primary};
+                background: {bg_input}; border: 1px solid {border_input}; border-radius: 7px;
+                height: 12px; text-align: center; color: {text_primary}; font-size: 9pt;
             }}
-            QProgressBar::chunk {{
-                background: {primary_grad};
-                border-radius: 6px;
+            QProgressBar::chunk {{ background: {accent.name()}; border-radius: 6px; }}
+            QSlider::groove:horizontal {{ height: 5px; background: {border_input}; border-radius: 2px; }}
+            QSlider::handle:horizontal {{
+                width: 15px; margin: -6px 0; border-radius: 7px;
+                background: {accent.name()}; border: 2px solid {bg_card};
+            }}
+            QToolButton {{
+                text-align: left; padding-left: 10px; min-height: 34px;
+            }}
+            QToolButton:checked {{
+                background: {selected_bg}; color: {selected_fg};
+                border-left: 3px solid {accent.name()};
+            }}
+            QToolTip {{
+                color: {text_primary}; background: {bg_card}; border: 1px solid {border_card}; padding: 6px;
             }}
         """)
 
         primary_btn_css = (
-            f"QPushButton {{ background: {primary_grad}; color: #ffffff; border: 1px solid {accent_border}; "
-            f"font-weight: 700; font-size: 12px; padding: 9px 14px; border-radius: 9px; }} "
-            f"QPushButton:hover {{ background: {primary_hover}; }}"
+            f"QPushButton {{ background: {accent.name()}; color: #FFFFFF; border: 1px solid {accent.name()}; "
+            f"font-weight: 700; font-size: 10pt; padding: 10px 14px; border-radius: 10px; }} "
+            f"QPushButton:hover {{ background: {accent_hover}; border-color: {accent_hover}; }}"
         )
-        self.privacy_pill.setStyleSheet(f"background: {badge_bg}; color: {badge_fg}; padding: 5px 10px; border-radius: 8px; font-weight: 600; font-size: 11px;")
+        self.privacy_pill.setStyleSheet(
+            f"background: {selected_bg}; color: {selected_fg}; padding: 6px 11px; "
+            "border-radius: 8px; font-size: 9pt; font-weight: 700; letter-spacing: 0.3px;"
+        )
         self.save_top_btn.setStyleSheet(primary_btn_css)
-        self.commit_tone_btn.setStyleSheet(primary_btn_css)
-        self.commit_filter_btn.setStyleSheet(primary_btn_css)
-        self.remove_bg_btn.setStyleSheet(primary_btn_css)
-        self.apply_brush_cutout_btn.setStyleSheet(primary_btn_css)
-        self.apply_crop_btn.setStyleSheet(primary_btn_css)
-        self.dl_model_btn.setStyleSheet(primary_btn_css)
-        self.cancel_btn.setStyleSheet("background: #b91c1c; color: #ffffff; font-weight: bold; border-radius: 7px; padding: 4px 10px;")
-        self.status_label.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
-        self.hw_label.setStyleSheet(f"background: {bg_input}; color: {text_primary}; padding: 9px; border-radius: 8px; font-size: 11px;")
-        self.model_info.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
+        for widget in (
+            self.commit_tone_btn, self.commit_filter_btn, self.remove_bg_btn,
+            self.apply_brush_cutout_btn, self.apply_crop_btn, self.dl_model_btn,
+        ):
+            widget.setStyleSheet(primary_btn_css)
+        self.cancel_btn.setStyleSheet(
+            "QPushButton { background: #B83C49; color: white; border: none; "
+            "font-weight: 700; border-radius: 8px; padding: 7px 12px; }"
+        )
+        self.status_label.setStyleSheet(f"color: {text_muted}; font-size: 9pt;")
+        self.hw_label.setStyleSheet(
+            f"background: {bg_input}; color: {text_primary}; padding: 11px; "
+            "border-radius: 10px; font-size: 9pt;"
+        )
+        self.model_info.setStyleSheet(f"color: {text_muted}; font-size: 9pt;")
         for fl in (self.footer_res_lbl, self.footer_engine_lbl, self.footer_ram_lbl):
-            fl.setStyleSheet(f"color: {text_muted}; font-size: 11px;")
+            fl.setStyleSheet(f"color: {text_muted}; font-size: 9pt;")
+        if hasattr(self, "accent_btn"):
+            self.accent_btn.setStyleSheet(
+                f"QPushButton {{ background: {accent.name()}; color: #FFFFFF; "
+                f"border: 1px solid {accent.name()}; border-radius: 8px; padding: 7px 12px; }}"
+            )
 
         for nb, ikind in zip(self.nav_btns, ("studio", "tone", "filters", "cutout", "settings")):
             nb.setIcon(create_ui_icon(ikind, nav_icon_col, 20))
-
         for fb in self.filter_thumbs.values():
-            fb.apply_theme(self.theme_mode)
-
+            fb.apply_theme(self.theme_mode, self.accent_color)
         self.viewport.apply_theme(self.theme_mode)
         self.toast.apply_theme(self.theme_mode)
 
@@ -5292,11 +5344,13 @@ class ImikeepWindow(QMainWindow):
             self.load_image_path(path)
 
     def focus_generate_mode(self):
-        self.clear_canvas()
-        self.nav_btns[0].setChecked(True)
-        self.switch_inspector_page(0)
-        self.viewport.prompt_input.setFocus()
-        self.toast.show_message("Enter a prompt in the dock below and click Generate")
+        if not self.current_image:
+            self.open_photo()
+        if self.current_image:
+            self.nav_btns[0].setChecked(True)
+            self.switch_inspector_page(0)
+            self.viewport.prompt_input.setFocus()
+            self.toast.show_message("Describe the change you want to make, then select Apply Edit")
 
     def paste_from_clipboard(self):
         cb = QApplication.clipboard()
@@ -5468,10 +5522,13 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Please wait for the current AI task to finish")
             return
         active_source = self.edited_image or self.current_image
+        if not active_source:
+            self.toast.show_message("Open a photo first. Imikeep is built for editing existing images.")
+            return
         prompt_txt = sanitize_prompt(self.viewport.prompt_input.toPlainText())
         if not prompt_txt:
             self.viewport.prompt_input.setFocus()
-            self.toast.show_message("Enter a prompt first to apply a local AI edit or generate")
+            self.toast.show_message("Describe the edit you want to make")
             return
         self._record_recent_prompt(prompt_txt)
         self._start_worker(source_path=active_source, quick_tool=None)
