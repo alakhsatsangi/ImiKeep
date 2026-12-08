@@ -535,7 +535,6 @@ def pil_rgba_to_qpixmap(rgba_img: Image.Image) -> QPixmap:
     return QPixmap.fromImage(qimg)
 
 
-# --- CLEAN VECTOR ICONS (ZERO EMOJIS) ---
 def create_imikeep_icon(size: int = 64) -> QIcon:
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
@@ -925,14 +924,10 @@ class U2NetPOnnxSegmenter:
         orig_h, orig_w = rgb_np.shape[:2]
         net = self._ensure_loaded()
 
-        # 1. Resize to 320x320 & normalize using fixed [0, 1] scale and ImageNet statistics
         resized = cv2.resize(rgb_np, self.INPUT_SIZE, interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
         normalized = (resized - self.MEAN) / self.STD
-
-        # 2. Convert HWC -> NCHW (1, 3, 320, 320) contiguous float32 blob
         blob = np.ascontiguousarray(normalized.transpose(2, 0, 1)[None, :, :, :], dtype=np.float32)
 
-        # 3. Thread-safe OpenCV DNN inference -> Output 0 (d0 fused saliency map)
         with self._lock:
             net.setInput(blob)
             out_names = net.getUnconnectedOutLayersNames()
@@ -951,7 +946,6 @@ class U2NetPOnnxSegmenter:
         else:
             saliency = np.zeros(self.INPUT_SIZE, dtype=np.float32)
 
-        # 4. Upsample smoothly back to native resolution & align matte edges to image gradients
         alpha_up = cv2.resize(saliency, (orig_w, orig_h), interpolation=cv2.INTER_CUBIC)
         alpha_up = np.clip(alpha_up, 0.0, 1.0)
 
@@ -992,7 +986,6 @@ class SegmentationEngine:
 
         alpha_f32: np.ndarray | None = None
 
-        # Primary: U2-NetP ONNX
         if self.u2netp.is_available():
             try:
                 alpha_f32 = self.u2netp.predict_alpha(rgb_np)
@@ -1001,7 +994,6 @@ class SegmentationEngine:
                 self.u2netp._load_error = str(exc)
                 alpha_f32 = None
 
-        # Secondary fallback: GrabCut (only when models/u2netp.onnx is absent)
         if alpha_f32 is None:
             self.last_backend_used = "grabcut_fallback"
             gc_mask = np.full((h, w), cv2.GC_PR_BGD, dtype=np.uint8)
@@ -1026,7 +1018,6 @@ class SegmentationEngine:
         if scribble_mask is not None:
             sm_full = cv2.resize(scribble_mask, (w, h), interpolation=cv2.INTER_NEAREST) if scribble_mask.shape[:2] != (h, w) else scribble_mask
 
-            # 1. Smart object-aware flood expansion
             smart_only = np.full_like(sm_full, 128)
             smart_only[sm_full > 235] = 255
             smart_only[sm_full < 20] = 0
@@ -1041,7 +1032,6 @@ class SegmentationEngine:
                 erase_mask = cv2.GaussianBlur(cv2.resize(erase_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32), (0, 0), 1.5)
                 alpha_f32 = np.maximum(alpha_f32, keep_mask) * (1.0 - erase_mask)
 
-            # 2. Simple manual brush (exact painted strokes only, no smart expansion)
             simple_keep = ((sm_full >= 200) & (sm_full <= 235)).astype(np.float32)
             simple_erase = ((sm_full >= 20) & (sm_full <= 55)).astype(np.float32)
             if np.any(simple_keep > 0):
@@ -1057,7 +1047,6 @@ class SegmentationEngine:
         return Image.fromarray(rgba_np, mode="RGBA"), Image.fromarray(alpha_u8, mode="L")
 
 
-# Global singleton segmentation engine reused across all worker calls
 SEGMENTATION_ENGINE = SegmentationEngine()
 
 
@@ -1122,15 +1111,12 @@ def apply_portrait_lens_blur(orig_rgba: Image.Image, subject_alpha: Image.Image)
     rgb_np = np.asarray(orig_rgba.convert("RGB"), dtype=np.float32)
     h, w = rgb_np.shape[:2]
 
-    # Create a smooth optical depth/foreground matte by feathering the subject boundary
     alpha_f = np.asarray(subject_alpha, dtype=np.float32) / 255.0
     feather_k = max(11, (min(w, h) // 36) | 1)
     soft_matte = cv2.GaussianBlur(alpha_f, (feather_k, feather_k), 0)
-    # Preserve inner subject core while keeping edge transition silky smooth
     core = np.clip((alpha_f - 0.85) / 0.15, 0.0, 1.0)
     matte = np.clip(np.maximum(soft_matte, core * 0.96), 0.0, 1.0)[..., None]
 
-    # Optical lens defocus with subtle highlight boost in out-of-focus regions
     blur_k = max(15, (min(w, h) // 22) | 1)
     defocused = cv2.GaussianBlur(rgb_np, (blur_k, blur_k), 0)
     lum = (0.299 * defocused[..., 0] + 0.587 * defocused[..., 1] + 0.114 * defocused[..., 2]) / 255.0
@@ -1161,19 +1147,16 @@ def upscale_2x_super_detail(orig_rgba: Image.Image) -> Image.Image:
     clean_bgr = cv2.bilateralFilter(bgr, d=5, sigmaColor=24, sigmaSpace=5)
     up_bgr = cv2.resize(clean_bgr, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
 
-    # Edge-directed detail mask
     gray = cv2.cvtColor(up_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     edge_mag = np.clip(np.sqrt(gx * gx + gy * gy) * 2.4, 0.0, 1.0)[..., None]
 
-    # High-pass detail layer blended primarily along structural edges
     smooth_up = cv2.GaussianBlur(up_bgr.astype(np.float32), (0, 0), sigmaX=1.35)
     high_pass = up_bgr.astype(np.float32) - smooth_up
     gain = 0.35 + 1.15 * edge_mag
     crisp_bgr = np.clip(up_bgr.astype(np.float32) + high_pass * gain, 0, 255).astype(np.uint8)
 
-    # Gentle CLAHE micro-contrast on L channel
     lab = cv2.cvtColor(crisp_bgr, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=1.35, tileGridSize=(8, 8))
@@ -1233,7 +1216,6 @@ def expand_transparent_canvas(img: Image.Image, crop_box: tuple[int, int, int, i
     rgb = np.where(valid[..., None] > 0, np.asarray(canvas.convert("RGB")),
                    (rgb.astype(np.float32) * (1.0 - blend) + extended.astype(np.float32) * blend).clip(0,255).astype(np.uint8))
     out = np.dstack([rgb, np.full((new_h, new_w), 255, dtype=np.uint8)])
-    # Original source area remains untouched.
     return Image.fromarray(out, "RGBA")
 
 
@@ -1873,7 +1855,6 @@ class DownloadWorker(QThread):
                 self.finished.emit(False, str(e))
                 return
 
-        # Verify the completed package before reporting success.
         installed, missing = get_model_install_status(self.model_info)
         if not installed:
             self.progress.emit(
@@ -1936,6 +1917,26 @@ def _resolve_yunet_model_path() -> str | None:
     return None
 
 
+def _ensure_yunet_model_path() -> str | None:
+    """Return a local YuNet ONNX path, downloading it once if missing and online."""
+    existing = _resolve_yunet_model_path()
+    if existing is not None:
+        return existing
+    if not hasattr(cv2, "FaceDetectorYN") or not has_internet_connection(timeout=1.5):
+        return None
+    try:
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        downloaded = hf_hub_download(
+            repo_id="opencv/face_detection_yunet",
+            filename="face_detection_yunet_2023mar.onnx",
+            local_dir=str(MODELS_DIR),
+            token=os.getenv("HF_TOKEN") or None,
+        )
+        return str(downloaded) if Path(downloaded).is_file() else _resolve_yunet_model_path()
+    except Exception:
+        return None
+
+
 def is_face_detector_available() -> bool:
     """Return True if at least one face detection backend is usable in this environment."""
     try:
@@ -1977,7 +1978,6 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
         mask = np.zeros((h, w), dtype=np.uint8)
         detected = False
 
-        # 1. MediaPipe FaceMesh / FaceDetection (if installed and legacy solutions API is present)
         try:
             import mediapipe as mp
             sols = getattr(mp, "solutions", None)
@@ -2020,25 +2020,23 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
         except Exception:
             detected = bool(np.any(mask))
 
-        # 2. OpenCV YuNet ONNX FaceDetectorYN (works even when CascadeClassifier is absent)
         if not detected and hasattr(cv2, "FaceDetectorYN"):
             try:
                 yunet_path = _resolve_yunet_model_path()
                 if yunet_path is not None:
-                    yn = cv2.FaceDetectorYN.create(yunet_path, "", (w, h), 0.75, 0.3, 5000)
+                    yn = cv2.FaceDetectorYN.create(yunet_path, "", (w, h), 0.55, 0.3, 5000)
                     bgr = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2BGR)
                     _, faces_yn = yn.detect(bgr)
                     if faces_yn is not None:
                         for row in faces_yn:
                             x, y, fw, fh = int(row[0]), int(row[1]), int(row[2]), int(row[3])
                             if fw > 8 and fh > 8:
-                                cx, cy = x + fw // 2, y + int(fh * 0.50)
-                                cv2.ellipse(mask, (cx, cy), (int(fw * 0.56), int(fh * 0.68)), 0, 0, 360, 255, -1)
+                                cx, cy = x + fw // 2, y + int(fh * 0.48)
+                                cv2.ellipse(mask, (cx, cy), (int(fw * 0.54), int(fh * 0.60)), 0, 0, 360, 255, -1)
                                 detected = True
             except Exception:
                 detected = bool(np.any(mask))
 
-        # 3. OpenCV CascadeClassifier (guarded against minimal/headless OpenCV builds)
         if not detected:
             cascade_cls = _get_cascade_classifier_cls()
             if cascade_cls is not None:
@@ -2074,7 +2072,12 @@ def build_face_protection_mask(original: Image.Image, max_detection_side: int = 
         return None
 
 
-def preserve_detected_face_pixels(original: Image.Image, edited: Image.Image, face_mask: np.ndarray | None = None) -> Image.Image:
+def preserve_detected_face_pixels(
+    original: Image.Image,
+    edited: Image.Image,
+    face_mask: np.ndarray | None = None,
+    edit_strength: float = 0.72,
+) -> Image.Image:
     """Blends original facial pixels back with local luminance matching so lighting integrates seamlessly."""
     try:
         src = original.convert("RGBA")
@@ -2085,21 +2088,23 @@ def preserve_detected_face_pixels(original: Image.Image, edited: Image.Image, fa
         if face_mask is None:
             return out
 
-        feather = max(7, (min(w, h) // 65) | 1)
+        feather = max(9, (min(w, h) // 55) | 1)
         alpha = cv2.GaussianBlur(face_mask, (feather, feather), 0).astype(np.float32) / 255.0
         inner = cv2.erode(face_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather, feather)), iterations=1)
-        alpha[inner > 0] = 1.0
+        max_lock = 0.96 if edit_strength >= 0.65 else 1.0
+        alpha = np.clip(alpha * max_lock, 0.0, max_lock)
+        alpha[inner > 0] = max_lock
 
         src_rgb = np.asarray(src.convert("RGB"), dtype=np.float32)
         out_rgb = np.asarray(out.convert("RGB"), dtype=np.float32)
 
-        # Subtle color/exposure adaptation on the transition ring so face matches scene lighting
-        ring = (alpha > 0.05) & (alpha < 0.95)
+        # Color/exposure adaptation on the transition ring so face matches scene lighting
+        ring = (alpha > 0.05) & (alpha < (max_lock - 0.03))
         if np.any(ring):
             src_mean = src_rgb[ring].mean(axis=0)
             out_mean = out_rgb[ring].mean(axis=0)
-            gain = np.clip(out_mean / np.maximum(src_mean, 1.0), 0.82, 1.22)
-            adapted_src = np.clip(src_rgb * (0.75 + 0.25 * gain), 0, 255)
+            gain = np.clip(out_mean / np.maximum(src_mean, 1.0), 0.78, 1.28)
+            adapted_src = np.clip(src_rgb * (0.65 + 0.35 * gain), 0, 255)
         else:
             adapted_src = src_rgb
 
@@ -2289,6 +2294,10 @@ class EditWorker(QThread):
         mid = self.model_info["id"]
         is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid) or ("sd35" in mid)
         is_fast_distilled = ("lightning" in mid) or ("z-image" in mid) or ("klein" in mid)
+        # Only dedicated reference-edit models use -r; Flux/Z-Image/SD use -i + --strength (+ --mask) so edits anchor to the input pixels.
+        is_ref_editor = ("qwen-image-edit" in mid) and self.quick_tool != "crop"
+        eff_strength = 1.0 if self.quick_tool == "crop" else max(0.25, min(0.95, float(self.strength)))
+        uses_img2img_strength = bool(ref_img_path) and not is_ref_editor
 
         if is_modern_dit:
             cmd = [str(sd_exe), "--diffusion-model", str(Path(paths["diffusion"]).resolve())]
@@ -2300,23 +2309,29 @@ class EditWorker(QThread):
             cmd = [str(sd_exe), "-m", str(Path(paths["diffusion"]).resolve())]
 
         if ref_img_path:
-            is_ref_editor = ("flux" in mid) or ("qwen-image-edit" in mid)
-            if is_ref_editor and self.quick_tool != "crop":
+            if is_ref_editor:
                 cmd += ["-r", ref_img_path]
             else:
-                cmd += ["-i", ref_img_path, "--strength", str(round(1.0 if self.quick_tool == "crop" else self.strength, 2))]
+                cmd += ["-i", ref_img_path, "--strength", str(round(eff_strength, 2))]
                 if mask_img_path and Path(mask_img_path).exists():
                     cmd += ["--mask", mask_img_path]
 
         effective_prompt = self.prompt
-        if ref_img_path and self.face_lock and self.quick_tool != "crop":
-            effective_prompt = f"{self.prompt}, preserve exact original face identity and expression, edit only surrounding region"
+        if is_ref_editor and ref_img_path and self.face_lock:
+            effective_prompt = f"Keep the exact same person, face, and facial structure from the reference image; {self.prompt}"
+
+        if "z-image" in mid:
+            step_count = max(8, min(14, int(round(8.0 / eff_strength)))) if uses_img2img_strength else 8
+        elif is_fast_distilled:
+            step_count = max(6, min(14, int(round(5.0 / eff_strength)))) if uses_img2img_strength else 4
+        else:
+            step_count = max(16, min(28, int(round(14.0 / eff_strength)))) if uses_img2img_strength else 16
 
         cmd += [
             "-p", effective_prompt,
-            "--cfg-scale", "1.0" if is_modern_dit else "5.0",
+            "--cfg-scale", "1.0" if is_modern_dit else "5.5",
             "--sampling-method", "euler",
-            "--steps", "8" if "z-image" in mid else ("4" if is_fast_distilled else "16"),
+            "--steps", str(step_count),
             "-W", str(w),
             "-H", str(h),
             "--seed", "-1",
@@ -2540,19 +2555,29 @@ class EditWorker(QThread):
                     return
 
                 if self.face_lock:
-                    if is_face_detector_available():
-                        self.progress.emit(21, "Face Protection", "Detecting faces on a reduced preview (this can take a few seconds)...")
-                        f_mask = build_face_protection_mask(orig, max_detection_side=768)
-                        if f_mask is not None:
-                            # 0 = locked face, 255 = editable region
-                            self.progress.emit(23, "Face Protection", "Face detected. Preparing the editable-region mask...")
-                            inv_mask = Image.fromarray(255 - f_mask, mode="L").resize((infer_w, infer_h), Image.Resampling.NEAREST)
-                            face_mask_path = str((SESSION_DIR / f"facemask_{ts}.png").resolve())
-                            inv_mask.save(face_mask_path, "PNG", compress_level=1)
+                    try:
+                        if not is_face_detector_available():
+                            self.progress.emit(21, "Face Protection", "Preparing local face detector...")
+                            _ensure_yunet_model_path()
+                        if is_face_detector_available():
+                            self.progress.emit(21, "Face Protection", "Detecting faces on a reduced preview...")
+                            f_mask = build_face_protection_mask(orig, max_detection_side=768)
+                            if f_mask is not None:
+                                # 0 = locked face, 255 = editable region for sd-cli --mask
+                                inv_mask = Image.fromarray(255 - f_mask, mode="L").resize(
+                                    (infer_w, infer_h), Image.Resampling.NEAREST
+                                )
+                                face_mask_path = str((SESSION_DIR / f"facemask_{ts}.png").resolve())
+                                inv_mask.save(face_mask_path, "PNG", compress_level=1)
+                                self.progress.emit(23, "Face Protection", "Face detected. Mask and identity lock armed...")
+                            else:
+                                self.progress.emit(23, "Face Protection", "No face detected. Continuing full-frame edit...")
                         else:
-                            self.progress.emit(23, "Face Protection", "No face detected. Continuing without a face mask...")
-                    else:
-                        self.progress.emit(23, "Face Protection", "Face detector unavailable in OpenCV build. Continuing without face mask...")
+                            self.progress.emit(23, "Face Protection", "Face detector unavailable. Continuing without face mask...")
+                    except Exception:
+                        f_mask = None
+                        face_mask_path = None
+                        self.progress.emit(23, "Face Protection", "Face detector skipped. Continuing full-frame edit...")
 
                 if self._cancelled:
                     self.progress.emit(0, "Cancelled", "Edit cancelled during face protection.")
@@ -2592,9 +2617,9 @@ class EditWorker(QThread):
 
             if out_size != edited.size:
                 edited = edited.resize(out_size, Image.Resampling.LANCZOS)
-            if self.face_lock and self.image_path:
+            if self.face_lock and self.image_path and f_mask is not None:
                 self.progress.emit(92, "Protecting Identity", "Restoring detected source-face pixels to preserve facial geometry...")
-                edited = preserve_detected_face_pixels(orig, edited, face_mask=f_mask)
+                edited = preserve_detected_face_pixels(orig, edited, face_mask=f_mask, edit_strength=self.strength)
             edited.save(out_path, "PNG")
             del orig, edited
             gc.collect()
@@ -2753,7 +2778,6 @@ class InteractiveViewport(QWidget):
         ov_lay.addLayout(cards_row)
         ov_lay.addSpacing(90)
 
-        # 1. TOP DRAGGABLE UTILITY BAR
         self.hud = DraggableDock(self, "TopFloatingHUD")
         hud_lay = QHBoxLayout(self.hud)
         hud_lay.setContentsMargins(10, 5, 10, 5)
@@ -2805,7 +2829,6 @@ class InteractiveViewport(QWidget):
         hud_lay.addWidget(self.hud_clear)
         self.hud.hide()
 
-        # 2. BOTTOM FLOATING AI PROMPT BAR
         self.prompt_dock = DraggableDock(self, "BottomPromptDock")
         pd_lay = QVBoxLayout(self.prompt_dock)
         pd_lay.setContentsMargins(12, 9, 12, 9)
@@ -3063,7 +3086,6 @@ class InteractiveViewport(QWidget):
         self.dock_crop_btn.setIcon(create_ui_icon("crop", icon_col, 14))
         self.update()
 
-    # --- LOCKED-ASPECT CROP & CANVAS EXPANSION METHODS ---
     def start_crop_mode(self, aspect_ratio: float | None):
         active = self._edit_pix or self._orig_pix
         if not active or active.isNull():
@@ -3146,7 +3168,6 @@ class InteractiveViewport(QWidget):
             return "move"
         return None
 
-    # --- SMART MASK BRUSH METHODS ---
     def set_brush_mode(self, mode: str, radius: int = 28):
         self.brush_mode = mode
         self.brush_radius = radius
@@ -3750,7 +3771,6 @@ class ImikeepWindow(QMainWindow):
         outer_lay.setContentsMargins(12, 10, 12, 8)
         outer_lay.setSpacing(10)
 
-        # --- CLEAN TOP STUDIO HEADER BAR ---
         self.top_header = QFrame()
         self.top_header.setObjectName("CardPanel")
         th_lay = QHBoxLayout(self.top_header)
@@ -3776,11 +3796,9 @@ class ImikeepWindow(QMainWindow):
         th_lay.addWidget(self.save_top_btn)
         outer_lay.addWidget(self.top_header)
 
-        # --- 3-PANE STUDIO BODY ---
         body_lay = QHBoxLayout()
         body_lay.setSpacing(12)
 
-        # 1. LEFT TOOL RAIL (5 Separate Tabs: AI Studio, Tone, Filters, Cutout & Crop, Settings)
         self.tool_rail = QFrame()
         self.tool_rail.setObjectName("CardPanel")
         self.tool_rail.setFixedWidth(108)
@@ -3818,7 +3836,6 @@ class ImikeepWindow(QMainWindow):
         rail_lay.addStretch()
         body_lay.addWidget(self.tool_rail)
 
-        # 2. CENTER INTERACTIVE CANVAS
         self.viewport = InteractiveViewport()
         self.viewport.fileDropped.connect(self.load_image_path)
         self.viewport.requestOpen.connect(self.open_photo)
@@ -3844,7 +3861,6 @@ class ImikeepWindow(QMainWindow):
         self.viewport.recent_combo.currentIndexChanged.connect(self._pick_recent_prompt)
         body_lay.addWidget(self.viewport, stretch=1)
 
-        # 3. RIGHT CONTEXT INSPECTOR
         self.inspector_card = QFrame()
         self.inspector_card.setObjectName("CardPanel")
         self.inspector_card.setFixedWidth(410)
@@ -3868,7 +3884,6 @@ class ImikeepWindow(QMainWindow):
 
         insp_outer.addWidget(self.inspector_stack, stretch=1)
 
-        # LIVE PHASE & LOADER STATUS PANEL (Bottom-Right)
         prog_box = QFrame()
         prog_box.setObjectName("PromptCard")
         pb_lay = QVBoxLayout(prog_box)
@@ -3904,7 +3919,6 @@ class ImikeepWindow(QMainWindow):
         body_lay.addWidget(self.inspector_card)
         outer_lay.addLayout(body_lay, stretch=1)
 
-        # --- BOTTOM TELEMETRY FOOTER ---
         self.footer_bar = QHBoxLayout()
         self.footer_res_lbl = QLabel("Canvas: Empty")
         self.footer_engine_lbl = QLabel(f"Engine: {self.engine_tag}")
@@ -3962,13 +3976,12 @@ class ImikeepWindow(QMainWindow):
                     break
 
         saved_strength = int(_CFG.get("edit_strength", 55))
-        saved_strength = max(15, min(90, saved_strength))
+        saved_strength = max(20, min(95, saved_strength))
         self.strength_slider.setValue(saved_strength)
         self._on_strength_changed(saved_strength)
 
         self.delete_cache_cb.setChecked(bool(_CFG.get("delete_cache_on_exit", False)))
 
-    # --- INSPECTOR PAGE 0: AI STUDIO ---
     def _build_ai_studio_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -4007,7 +4020,7 @@ class ImikeepWindow(QMainWindow):
             [(0.0, "#38bdf8"), (0.5, "#6366f1"), (1.0, "#a855f7")],
             default_val=55
         )
-        self.strength_slider.setRange(15, 90)
+        self.strength_slider.setRange(20, 95)
         self.strength_slider.setValue(55)
         self.strength_slider.valueChanged.connect(self._on_strength_changed)
         lay.addWidget(self.strength_slider)
@@ -4129,7 +4142,6 @@ class ImikeepWindow(QMainWindow):
             self._preset_slots[idx] = slot
             btn.clicked.connect(slot)
 
-    # --- INSPECTOR PAGE 1: TONE ADJUSTMENTS ---
     def _build_tone_adjust_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -4207,7 +4219,6 @@ class ImikeepWindow(QMainWindow):
         lay.addLayout(btn_row)
         return page
 
-    # --- INSPECTOR PAGE 2: DEDICATED FILTERS TAB (LARGE SIDEBAR PREVIEWS + INTENSITY) ---
     def _build_filters_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -4287,7 +4298,6 @@ class ImikeepWindow(QMainWindow):
         lay.addLayout(f_btn_row)
         return page
 
-    # --- INSPECTOR PAGE 3: SMART CUTOUT, BRUSH & LOCKED CROP / EXPAND ---
     def _build_cutout_crop_page(self) -> QWidget:
         page = QWidget()
         scroll = QScrollArea(page)
@@ -4465,7 +4475,6 @@ class ImikeepWindow(QMainWindow):
         scroll.setWidget(inner)
         return page
 
-    # --- INSPECTOR PAGE 4: SETTINGS & LOCAL MODELS ---
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -4778,7 +4787,6 @@ class ImikeepWindow(QMainWindow):
         save_config({"recent_prompts": self.recent_prompts})
         self._refresh_recent_combo()
 
-    # --- DOCK CROP & ENTER HANDLERS ---
     def _on_dock_crop_toggled(self, checked: bool):
         active = self.edited_image or self.current_image
         if not active:
@@ -4806,7 +4814,6 @@ class ImikeepWindow(QMainWindow):
         if self.viewport.crop_active and not self.viewport.prompt_input.hasFocus():
             self._commit_crop_canvas()
 
-    # --- LOCKED CROP & CANVAS EXPANSION HANDLERS ---
     def _activate_locked_crop(self, aspect_ratio: float | None, label: str):
         active = self.edited_image or self.current_image
         if not active:
@@ -4876,7 +4883,6 @@ class ImikeepWindow(QMainWindow):
             fill_transparent=fill_transparent,
         )
 
-    # --- SMART OBJECT BRUSH HANDLERS ---
     def _set_mask_brush_mode(self, mode: str):
         all_btns = (
             self.brush_restore_btn,
@@ -4933,7 +4939,6 @@ class ImikeepWindow(QMainWindow):
         self.viewport.clear_scribble_mask()
         self._start_worker(source_path=src, quick_tool="remove_bg", scribble_mask=scribble)
 
-    # --- LARGE LIVE FILTER PREVIEWS, INTENSITY & TONE SLIDERS ---
     def _refresh_filter_previews(self):
         src = self.edited_image or self.current_image
         if src and Path(src).exists():
@@ -5100,7 +5105,6 @@ class ImikeepWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Backdrop Error", f"Could not prepare the backdrop: {exc}")
 
-    # --- SINGLE-MODEL DOWNLOAD & STORAGE MANAGEMENT ---
     def change_models_folder(self):
         global MODELS_DIR
         chosen = QFileDialog.getExistingDirectory(self, "Choose Folder to Store Local AI Models", str(MODELS_DIR))
@@ -5190,7 +5194,6 @@ class ImikeepWindow(QMainWindow):
             self.worker.cancel()
         self.phase_badge.setText("Phase: Cancelling...")
 
-    # --- IMAGE LOADING, CLIPBOARD & HISTORY ---
     def open_photo(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select Local Photo", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if path and is_safe_image_path(path):
@@ -5327,7 +5330,6 @@ class ImikeepWindow(QMainWindow):
             return
         self.viewport.set_split_mode(checked)
 
-    # --- EXECUTION & THREAD-SAFE DEBOUNCING ---
     def _set_busy_state(self, busy: bool, phase: str = "Idle", detail: str | None = None):
         self._is_busy = busy
         self.viewport.dock_run_btn.setEnabled(not busy)
