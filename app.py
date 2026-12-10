@@ -471,6 +471,51 @@ def read_gguf_architecture(file_path: Path) -> str | None:
     architecture, metadata_valid = _read_gguf_architecture_info(file_path)
     return architecture if metadata_valid else None
 
+def load_universal_net(model_path: str, config_path: str = "") -> tuple[cv2.dnn.Net, str]:
+    """
+    Auto-detects the best supported backend/target on the user's machine.
+    Uses ENGINE_CLASSIC on OpenCV 5+ only when a GPU target is verified,
+    and uses the default graph engine on CPU with zero warnings.
+    """
+    # Normalize (backend, target) pairs to plain Python ints
+    available = {(int(b), int(t)) for b, t in cv2.dnn.getAvailableBackends()}
+
+    has_cuda = (
+        hasattr(cv2, "cuda")
+        and cv2.cuda.getCudaEnabledDeviceCount() > 0
+        and (cv2.dnn.DNN_BACKEND_CUDA, cv2.dnn.DNN_TARGET_CUDA) in available
+    )
+    has_opencl = (
+        hasattr(cv2, "ocl")
+        and cv2.ocl.haveOpenCL()
+        and (cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_OPENCL) in available
+    )
+
+    if has_cuda:
+        backend, target, device = cv2.dnn.DNN_BACKEND_CUDA, cv2.dnn.DNN_TARGET_CUDA, "CUDA GPU"
+    elif has_opencl:
+        cv2.ocl.setUseOpenCL(True)
+        backend, target, device = cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_OPENCL, "OpenCL GPU"
+    else:
+        backend, target, device = None, None, "CPU"
+
+    # Only force ENGINE_CLASSIC on OpenCV 5+ when accelerating on a GPU
+    kwargs = {}
+    if target is not None and hasattr(cv2.dnn, "ENGINE_CLASSIC"):
+        kwargs["engine"] = cv2.dnn.ENGINE_CLASSIC
+
+    net = (
+        cv2.dnn.readNet(model_path, config_path, **kwargs)
+        if config_path
+        else cv2.dnn.readNet(model_path, **kwargs)
+    )
+
+    if backend is not None and target is not None:
+        net.setPreferableBackend(backend)
+        net.setPreferableTarget(target)
+
+    return net, device
+
 
 def sanitize_prompt(text: str) -> str:
     cleaned = "".join(ch for ch in text if ch.isprintable() or ch in ("\n", "\t"))
@@ -934,9 +979,8 @@ class U2NetPOnnxSegmenter:
             if not os.path.isfile(self.model_path):
                 self._load_error = f"Model not found: {self.model_path}"
                 raise FileNotFoundError(self._load_error)
-            net = cv2.dnn.readNetFromONNX(self.model_path)
-            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            net, device = load_universal_net("path/to/model.onnx")
+            print(f"Running inference on: {device}")
             self._net = net
             return self._net
 
@@ -1575,8 +1619,8 @@ class FilterCardButton(QToolButton):
         self.setText(label_text)
         self.setCheckable(True)
         self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        self.setIconSize(QSize(154, 94))
-        self.setFixedSize(164, 126)
+        self.setIconSize(QSize(124, 76))
+        self.setFixedSize(134, 108)
         self.setCursor(Qt.PointingHandCursor)
         self.apply_theme("dark")
 
@@ -1612,7 +1656,7 @@ class WrappingPromptEdit(QPlainTextEdit):
         super().__init__(parent)
         self.setWordWrapMode(self.wordWrapMode().WrapAtWordBoundaryOrAnywhere)
         self.setPlaceholderText("Describe the change you want to make to this photo…")
-        self.setFixedHeight(58)
+        self.setFixedHeight(30)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
@@ -2918,8 +2962,6 @@ class InteractiveViewport(QWidget):
         self.hud_grip.setToolTip("Drag to move toolbar")
         self.hud_grip.setCursor(Qt.OpenHandCursor)
 
-        self.hud_open = QPushButton("Open")
-        self.hud_open.setIcon(create_ui_icon("open"))
         self.hud_undo = QPushButton("")
         self.hud_undo.setToolTip("Undo (Ctrl+Z)")
         self.hud_undo.setIcon(create_ui_icon("undo"))
@@ -2943,7 +2985,6 @@ class InteractiveViewport(QWidget):
         self.hud_view_combo = QComboBox()
         self.hud_view_combo.addItems(["Fit", "1:1", "Fill"])
 
-        self.hud_open.clicked.connect(self.requestOpen.emit)
         self.hud_zoom_out.clicked.connect(lambda: self.adjust_zoom(0.85))
         self.hud_zoom_in.clicked.connect(lambda: self.adjust_zoom(1.18))
         self.hud_zoom_lbl.clicked.connect(self.reset_view)
@@ -2951,7 +2992,7 @@ class InteractiveViewport(QWidget):
 
         hud_lay.addWidget(self.hud_grip)
         for b in (
-            self.hud_open, self.hud_undo, self.hud_redo, self.hud_split, self.hud_hold,
+            self.hud_undo, self.hud_redo, self.hud_split, self.hud_hold,
             self.hud_zoom_out, self.hud_zoom_lbl, self.hud_zoom_in
         ):
             b.setCursor(Qt.PointingHandCursor)
@@ -2997,12 +3038,12 @@ class InteractiveViewport(QWidget):
         self.dock_grip.setCursor(Qt.OpenHandCursor)
 
         self.prompt_input = WrappingPromptEdit()
-        self.prompt_input.setFixedHeight(36)
+        self.prompt_input.setFixedHeight(30)
         self.prompt_input.submitRequested.connect(self.promptSubmitted.emit)
 
         self.recent_combo = QComboBox()
         self.recent_combo.setObjectName("RecentDockCombo")
-        self.recent_combo.setFixedWidth(124)
+        self.recent_combo.setFixedWidth(96)
         self.recent_combo.setFixedHeight(28)
         self.recent_combo.setToolTip("Recent prompts")
 
@@ -3265,7 +3306,6 @@ class InteractiveViewport(QWidget):
             """)
             icon_col = "#E5E7EB"
 
-        self.hud_open.setIcon(create_ui_icon("open", icon_col))
         self.hud_undo.setIcon(create_ui_icon("undo", icon_col))
         self.hud_redo.setIcon(create_ui_icon("redo", icon_col))
         self.hud_split.setIcon(create_ui_icon("split", icon_col))
@@ -3545,6 +3585,10 @@ class InteractiveViewport(QWidget):
         ix = self.prompt_dock.x()
         iy = max(56, self.prompt_dock.y() - self.ideas_strip.height() - 6)
         self.ideas_strip.move(ix, iy)
+        self.ideas_strip.show()
+        self.ideas_strip.raise_()
+        self.prompt_dock.show()
+        self.prompt_dock.raise_()
 
     def _get_drawn_rect(self, pix: QPixmap) -> QRectF:
         top_reserve = 58
@@ -3583,8 +3627,10 @@ class InteractiveViewport(QWidget):
             p.setPen(QPen(QColor("#323744"), 1.2))
         p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 12, 12)
 
-        active = self._live_preview_pix or (
-            self._orig_pix if self._force_original else (self._edit_pix or self._orig_pix)
+        active = (
+            self._orig_pix
+            if self._force_original
+            else (self._live_preview_pix or self._edit_pix or self._orig_pix)
         )
         if not active or active.isNull():
             p.end()
@@ -3795,7 +3841,9 @@ class InteractiveViewport(QWidget):
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+            urls = event.mimeData().urls()
+            if any(u.isLocalFile() and is_safe_image_path(u.toLocalFile()) for u in urls):
+                event.acceptProposedAction()
 
     def dropEvent(self, event):
         for url in event.mimeData().urls():
@@ -4000,7 +4048,7 @@ class ImikeepWindow(QMainWindow):
         self.brand_lbl = QLabel("Imikeep Studio")
         self.brand_lbl.setFont(QFont("Segoe UI", 13, QFont.Bold))
 
-        self.privacy_pill = QLabel("PRIVATE BY DESIGN · LOCAL PROCESSING")
+        # Clean top header matching Final Design HTML
 
         self.top_open_btn = QPushButton("Open Photo")
         self.top_open_btn.setCursor(Qt.PointingHandCursor)
@@ -4032,7 +4080,6 @@ class ImikeepWindow(QMainWindow):
 
         th_lay.addWidget(self.logo_lbl)
         th_lay.addWidget(self.brand_lbl)
-        th_lay.addWidget(self.privacy_pill)
         th_lay.addStretch()
         th_lay.addWidget(self.top_open_btn)
         th_lay.addWidget(self.top_paste_btn)
@@ -4125,11 +4172,16 @@ class ImikeepWindow(QMainWindow):
         self._tab_titles = ["AI Studio", "Tone & Light", "39 Film Filters", "Cutout & Crop", "9 Local Models"]
         self.inspector_title_lbl = QLabel(self._tab_titles[saved_tab])
         self.inspector_title_lbl.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.3px;")
-        self.inspector_badge_lbl = QLabel("INSPECTOR")
-        self.inspector_badge_lbl.setStyleSheet("font-size: 9px; font-weight: 800; letter-spacing: 0.6px;")
         ih_lay.addWidget(self.inspector_title_lbl)
         ih_lay.addStretch()
-        ih_lay.addWidget(self.inspector_badge_lbl)
+        self.inspector_close_btn = QToolButton()
+        self.inspector_close_btn.setText("×")
+        self.inspector_close_btn.setToolTip("Collapse Inspector")
+        self.inspector_close_btn.setCursor(Qt.PointingHandCursor)
+        self.inspector_close_btn.setFixedSize(24, 24)
+        self.inspector_close_btn.setStyleSheet("QToolButton { border: none; border-radius: 6px; font-size: 14px; font-weight: 700; } QToolButton:hover { background: rgba(128,128,128,45); }")
+        self.inspector_close_btn.clicked.connect(lambda: self.inspector_card.setVisible(False))
+        ih_lay.addWidget(self.inspector_close_btn)
         insp_outer.addWidget(self.inspector_hdr_bar)
 
         insp_content = QVBoxLayout()
@@ -4213,11 +4265,15 @@ class ImikeepWindow(QMainWindow):
         QShortcut(QKeySequence.Copy, self, activated=self.copy_to_clipboard)
         self._tone_preview_proxy: Image.Image | None = None
         self._tone_preview_proxy_src: str | None = None
+        self._tone_preview_timer = QTimer(self)
+        self._tone_preview_timer.setSingleShot(True)
+        self._tone_preview_timer.setInterval(16)
+        self._tone_preview_timer.timeout.connect(self._render_live_tone_preview)
 
-        sc_return = QShortcut(QKeySequence(Qt.Key_Return), self, activated=self._on_global_enter)
-        sc_return.setContext(Qt.WindowShortcut)
-        sc_enter = QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._on_global_enter)
-        sc_enter.setContext(Qt.WindowShortcut)
+        sc_return = QShortcut(QKeySequence(Qt.Key_Return), self.viewport, activated=self._on_global_enter)
+        sc_return.setContext(Qt.WidgetWithChildrenShortcut)
+        sc_enter = QShortcut(QKeySequence(Qt.Key_Enter), self.viewport, activated=self._on_global_enter)
+        sc_enter.setContext(Qt.WidgetWithChildrenShortcut)
 
         self.ram_timer = QTimer(self)
         self.ram_timer.setInterval(3000)
@@ -4390,23 +4446,7 @@ class ImikeepWindow(QMainWindow):
         self.preview_generation_btn.setEnabled(has_items)
         self.restore_generation_btn.setEnabled(has_items)
 
-        if hasattr(self, "history_rail_list"):
-            self.history_rail_list.clear()
-            rail_paths: list[str] = []
-            if source and Path(source).exists():
-                rail_paths.append(source)
-            for entry in entries[-12:]:
-                p = entry["path"]
-                if p not in rail_paths:
-                    rail_paths.append(p)
-            for p in reversed(rail_paths):
-                r_item = QListWidgetItem(
-                    QIcon(QPixmap(p).scaled(44, 44, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)),
-                    ""
-                )
-                r_item.setData(Qt.UserRole, p)
-                r_item.setToolTip(os.path.basename(p))
-                self.history_rail_list.addItem(r_item)
+
 
     def _record_ai_generation(self, path: str, source: str | None):
         if not source or not Path(path).exists():
@@ -4470,7 +4510,12 @@ class ImikeepWindow(QMainWindow):
         self.history_rail_list.setResizeMode(QListWidget.Adjust)
         self.history_rail_list.setMovement(QListWidget.Static)
         self.history_rail_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.history_rail_list.setStyleSheet("QListWidget { border: none; background: transparent; padding: 0px; }")
+        self.history_rail_list.setStyleSheet("""
+            QListWidget { border: none; background: transparent; padding: 0px; outline: none; }
+            QListWidget::item { border-radius: 9px; padding: 2px; margin: 1px 0; border: 1.5px solid transparent; }
+            QListWidget::item:selected { border: 1.5px solid #F59E0B; background: rgba(245, 158, 11, 28); }
+            QListWidget::item:hover { border: 1.5px solid rgba(245, 158, 11, 140); }
+        """)
         self.history_rail_list.setToolTip("Click a thumbnail to restore to canvas; double-click to preview")
         self.history_rail_list.itemClicked.connect(self._restore_from_history_rail)
         self.history_rail_list.itemDoubleClicked.connect(self._preview_from_history_rail)
@@ -4482,21 +4527,58 @@ class ImikeepWindow(QMainWindow):
         if not target or not Path(target).exists():
             self.toast.show_message("Open a photo first to pin a snapshot")
             return
+        self._push_history(target)
         self._record_ai_generation(target, self.current_image)
         self.toast.show_message("Pinned snapshot to History rail")
 
-    def _restore_from_history_rail(self, item: QListWidgetItem):
-        path = item.data(Qt.UserRole) if item else None
-        if not path or not Path(path).exists() or self._is_busy:
+    def _sync_history_rail(self):
+        if not hasattr(self, "history_rail_list"):
             return
-        self.edited_image = path if path != self.current_image else None
+        self.history_rail_list.blockSignals(True)
+        self.history_rail_list.clear()
+        total = len(self.history)
+        active_row = -1
+        for rev_idx, idx in enumerate(range(total - 1, -1, -1)):
+            p = self.history[idx]
+            if not p or not Path(p).exists():
+                continue
+            label = "Original" if idx == 0 else f"Step {idx}"
+            r_item = QListWidgetItem(
+                QIcon(QPixmap(p).scaled(44, 44, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)),
+                ""
+            )
+            r_item.setData(Qt.UserRole, p)
+            r_item.setData(Qt.UserRole + 1, idx)
+            r_item.setToolTip(f"{label} ({os.path.basename(p)})")
+            self.history_rail_list.addItem(r_item)
+            if idx == self.history_idx:
+                active_row = rev_idx
+        if 0 <= active_row < self.history_rail_list.count():
+            self.history_rail_list.setCurrentRow(active_row)
+        self.history_rail_list.blockSignals(False)
+
+    def _restore_from_history_rail(self, item: QListWidgetItem):
+        if not item or self._is_busy:
+            return
+        path = item.data(Qt.UserRole)
+        hist_idx = item.data(Qt.UserRole + 1)
+        if not path or not Path(path).exists():
+            return
+        self._invalidate_tone_preview_proxy()
+        if isinstance(hist_idx, int) and 0 <= hist_idx < len(self.history):
+            self.history_idx = hist_idx
+            self.edited_image = path if hist_idx > 0 else None
+        else:
+            self.edited_image = path if path != self.current_image else None
+            self._push_history(path)
         self.subject_source_image = path
         self.cutout_rgba_path = None
-        self._push_history(path)
+        self._reset_tone_sliders(silent=True)
         self.viewport.set_images(self.current_image, self.edited_image)
         self._refresh_filter_previews()
         self._update_resolution_footer(path)
-        self.toast.show_message("Restored snapshot from History rail")
+        self._update_history_buttons()
+        self.toast.show_message(f"Jumped to Step {self.history_idx + 1}/{len(self.history)}")
 
     def _preview_from_history_rail(self, item: QListWidgetItem):
         path = item.data(Qt.UserRole) if item else None
@@ -4737,9 +4819,6 @@ class ImikeepWindow(QMainWindow):
         self.brush_erase_btn = QPushButton("Smart Remove")
         self.simple_restore_btn = QPushButton("Simple Keep")
         self.simple_erase_btn = QPushButton("Simple Remove")
-        self.brush_off_btn = QPushButton("Clear Mode")
-        self.brush_off_btn.setVisible(False)
-        self.brush_off_btn.setCheckable(True)
 
         self.brush_mode_group = QButtonGroup(self)
         self.brush_mode_group.setExclusive(False)
@@ -4816,19 +4895,20 @@ class ImikeepWindow(QMainWindow):
         crop_hdr.setStyleSheet("font-size: 11px; font-weight: 700;")
         cb_lay.addWidget(crop_hdr)
 
-        crop_row = QHBoxLayout()
+        crop_row = QGridLayout()
+        crop_row.setSpacing(6)
         crop_specs = [
             ("1:1 Square", 1.0),
             ("4:5 Portrait", 4.0 / 5.0),
             ("16:9 Wide", 16.0 / 9.0),
             ("Free", None),
         ]
-        for r_txt, r_val in crop_specs:
+        for idx, (r_txt, r_val) in enumerate(crop_specs):
             cb = QPushButton(r_txt)
             cb.setMinimumHeight(30)
             cb.setCursor(Qt.PointingHandCursor)
             cb.clicked.connect(lambda _c=False, rv=r_val, rt=r_txt: self._activate_locked_crop(rv, rt))
-            crop_row.addWidget(cb)
+            crop_row.addWidget(cb, idx // 2, idx % 2)
         cb_lay.addLayout(crop_row)
 
         exp_row = QHBoxLayout()
@@ -4980,6 +5060,8 @@ class ImikeepWindow(QMainWindow):
         return page
 
     def switch_inspector_page(self, idx: int):
+        if hasattr(self, "inspector_card"):
+            self.inspector_card.setVisible(True)
         save_config({"active_tab": int(idx)})
         if idx != 3:
             if self.viewport.brush_mode != "off":
@@ -5129,16 +5211,14 @@ class ImikeepWindow(QMainWindow):
             f"font-weight: 700; font-size: 9.5pt; padding: 7px 13px; border-radius: 8px; }} "
             f"QPushButton:hover {{ background: {accent_hover}; border-color: {accent_hover}; }}"
         )
-        self.privacy_pill.setStyleSheet(
-            f"background: transparent; color: {text_muted}; border: 1px solid {border_card}; "
-            "padding: 4px 9px; border-radius: 999px; font-size: 8.5pt; font-weight: 800; letter-spacing: 0.4px;"
-        )
         self.save_top_btn.setStyleSheet(primary_btn_css)
+        self._primary_btn_css = primary_btn_css
         for widget in (
             self.commit_tone_btn, self.commit_filter_btn, self.remove_bg_btn,
-            self.apply_brush_cutout_btn, self.apply_crop_btn, self.dl_model_btn,
+            self.apply_brush_cutout_btn, self.apply_crop_btn,
         ):
             widget.setStyleSheet(primary_btn_css)
+        self.update_model_info()
         self.cancel_btn.setStyleSheet(
             "QPushButton { background: #B83C49; color: white; border: none; "
             "font-weight: 700; border-radius: 8px; padding: 6px 11px; }"
@@ -5151,8 +5231,6 @@ class ImikeepWindow(QMainWindow):
         self.model_info.setStyleSheet(f"color: {text_muted}; font-size: 8.5pt;")
         for fl in (self.footer_res_lbl, self.footer_engine_lbl, self.footer_ram_lbl):
             fl.setStyleSheet(f"color: {text_muted}; font-size: 8.5pt;")
-        if hasattr(self, "inspector_badge_lbl"):
-            self.inspector_badge_lbl.setStyleSheet(f"color: {text_muted}; font-size: 8pt; font-weight: 800; letter-spacing: 0.6px;")
         if hasattr(self, "history_rail_title"):
             self.history_rail_title.setStyleSheet(f"color: {text_muted}; font-size: 8pt; font-weight: 800; letter-spacing: 0.6px;")
         if hasattr(self, "accent_btn"):
@@ -5187,7 +5265,7 @@ class ImikeepWindow(QMainWindow):
         rc = self.viewport.recent_combo
         rc.blockSignals(True)
         rc.clear()
-        rc.addItem("Recent Prompts (Max 3)...")
+        rc.addItem("Recent...")
         for item in self.recent_prompts[:3]:
             rc.addItem(item)
         rc.blockSignals(False)
@@ -5364,18 +5442,18 @@ class ImikeepWindow(QMainWindow):
         src = self.edited_image or self.current_image
         if src and Path(src).exists():
             with Image.open(src) as im:
-                base = ImageOps.fit(im.convert("RGB"), (162, 102), method=Image.Resampling.LANCZOS)
+                base = ImageOps.fit(im.convert("RGB"), (124, 76), method=Image.Resampling.LANCZOS)
         else:
-            base = Image.new("RGB", (162, 102))
+            base = Image.new("RGB", (124, 76))
             draw = ImageDraw.Draw(base)
-            for xx in range(162):
-                draw.line([(xx, 0), (xx, 102)], fill=(int(45 + xx * 1.15), int(95 + xx * 0.65), int(185 - xx * 0.72)))
+            for xx in range(124):
+                draw.line([(xx, 0), (xx, 76)], fill=(int(45 + xx * 1.5), int(95 + xx * 0.85), int(185 - xx * 0.94)))
 
         for fname, btn in self.filter_thumbs.items():
             filtered = apply_color_filter(base, fname, intensity=1.0)
             pix = pil_rgb_to_qpixmap(filtered)
             btn.setIcon(QIcon(pix))
-            btn.setIconSize(QSize(162, 102))
+            btn.setIconSize(QSize(124, 76))
 
     def _select_filter_preset(self, fname: str):
         self.active_filter = fname
@@ -5416,6 +5494,12 @@ class ImikeepWindow(QMainWindow):
             return None
 
     def _update_live_tone_preview(self):
+        if hasattr(self, "_tone_preview_timer"):
+            self._tone_preview_timer.start()
+        else:
+            self._render_live_tone_preview()
+
+    def _render_live_tone_preview(self):
         active_src = self.edited_image or self.current_image
         proxy = self._get_tone_preview_proxy(active_src)
         if proxy is None:
@@ -5585,6 +5669,7 @@ class ImikeepWindow(QMainWindow):
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
         installed_ok, missing = get_model_install_status(m)
         free_gb = get_free_gb(MODELS_DIR)
+        needs_download = False
         if not m.get("files"):
             self.dl_model_btn.setText("Built-in & Ready Offline")
             status_tag = " [Built-in Offline]"
@@ -5592,6 +5677,7 @@ class ImikeepWindow(QMainWindow):
             self.dl_model_btn.setText("Installed Locally")
             status_tag = " [Installed Locally]"
         else:
+            needs_download = True
             total_req = len(m["files"])
             present_cnt = total_req - len(missing)
             if present_cnt > 0:
@@ -5600,6 +5686,10 @@ class ImikeepWindow(QMainWindow):
             else:
                 self.dl_model_btn.setText(f"Download Model ({m['size']})")
                 status_tag = f" [{free_gb} GB free]"
+        if needs_download and hasattr(self, "_primary_btn_css"):
+            self.dl_model_btn.setStyleSheet(self._primary_btn_css)
+        else:
+            self.dl_model_btn.setStyleSheet("")
         self.model_info.setText(f"Size: {m['size']}{status_tag} | {m['license']}\n{m['desc']}")
 
     def on_dl_finished(self, ok: bool, _reason: str):
@@ -5724,6 +5814,7 @@ class ImikeepWindow(QMainWindow):
         if hasattr(self, "top_undo_btn"):
             self.top_undo_btn.setEnabled(can_undo)
             self.top_redo_btn.setEnabled(can_redo)
+        self._sync_history_rail()
 
     def undo_edit(self):
         if self._is_busy:
