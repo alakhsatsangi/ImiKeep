@@ -13,6 +13,8 @@ import random
 import threading
 from pathlib import Path
 
+import shiboken6
+
 os.environ["HF_HUB_VERBOSITY"] = "error"
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
@@ -181,6 +183,7 @@ MODELS_CATALOG = [
                 "role": "llm",
                 "repo": "unsloth/Qwen3-4B-GGUF",
                 "filename": "Qwen3-4B-Q4_K_M.gguf",
+                "shared_key": "qwen3-4b-q4km",
                 "match_tokens": ["qwen3", ".gguf"],
             },
         ]
@@ -211,6 +214,7 @@ MODELS_CATALOG = [
                 "role": "llm",
                 "repo": "unsloth/Qwen3-4B-GGUF",
                 "filename": "Qwen3-4B-Q4_K_M.gguf",
+                "shared_key": "qwen3-4b-q4km",
                 "match_tokens": ["qwen3", ".gguf"],
             },
         ]
@@ -277,6 +281,7 @@ MODELS_CATALOG = [
                 "role": "llm",
                 "repo": "unsloth/Qwen3-4B-GGUF",
                 "filename": "Qwen3-4B-Q4_K_M.gguf",
+                "shared_key": "qwen3-4b-q4km",
                 "match_tokens": ["qwen3", ".gguf"],
             },
         ]
@@ -784,11 +789,39 @@ def _find_matching_local_file(
     return None
 
 
+def shared_component_path(item: dict) -> Path:
+    """Stable location for model components explicitly shared by multiple models."""
+    key = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(item.get("shared_key", "shared")))
+    return MODELS_DIR / "_shared" / key / Path(item["filename"]).name
+
+
+def _find_legacy_shared_component(item: dict, role: str) -> Path | None:
+    """Reuse a valid component from older per-model installs before downloading again."""
+    for model in MODELS_CATALOG:
+        model_dir = model_storage_dir(model)
+        candidate = model_dir / item["filename"]
+        if _is_valid_role_candidate(candidate, role):
+            return candidate
+        if model_dir.is_dir():
+            try:
+                for found in model_dir.rglob(Path(item["filename"]).name):
+                    if _is_valid_role_candidate(found, role):
+                        return found
+            except OSError:
+                continue
+    return None
+
+
 def get_model_paths(model_info: dict) -> dict:
     model_dir = model_storage_dir(model_info)
     paths = {}
     for item in model_info.get("files", []):
         role = item["role"]
+        if item.get("shared_key"):
+            shared_path = shared_component_path(item)
+            matched = shared_path if _is_valid_role_candidate(shared_path, role) else _find_legacy_shared_component(item, role)
+            paths[role] = matched if matched is not None else shared_path
+            continue
         matched = _find_matching_local_file(
             role, item["filename"], item.get("match_tokens", []), model_dir
         )
@@ -1797,6 +1830,8 @@ class DownloadWorker(QThread):
                 repo_files_cache,
             )
             short_name = Path(resolved_filename).name
+            destination_dir = shared_component_path(item).parent if item.get("shared_key") else model_dir
+            destination_dir.mkdir(parents=True, exist_ok=True)
             step_prefix = f"[{idx + 1}/{total_files}] {short_name}"
             self.progress.emit(int((idx / total_files) * 100), "Downloading", f"Connecting: {step_prefix}...")
 
@@ -1829,7 +1864,7 @@ class DownloadWorker(QThread):
                 hf_hub_download(
                     repo_id=item["repo"],
                     filename=resolved_filename,
-                    local_dir=str(model_dir),
+                    local_dir=str(destination_dir),
                     token=os.getenv("HF_TOKEN") or None,
                     tqdm_class=QtTqdm
                 )
@@ -3825,6 +3860,25 @@ class BackdropPositionDialog(QDialog):
         return self.canvas.render_image()
 
 
+def _qt_object_is_valid(obj) -> bool:
+    """Check the Shiboken wrapper before calling into a Qt C++ object."""
+    if obj is None:
+        return False
+    try:
+        return bool(shiboken6.isValid(obj))
+    except Exception:
+        return False
+
+
+def _safe_thread_running(worker) -> bool:
+    if not _qt_object_is_valid(worker):
+        return False
+    try:
+        return bool(worker.isRunning())
+    except RuntimeError:
+        return False
+
+
 class ImikeepWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -3834,9 +3888,9 @@ class ImikeepWindow(QMainWindow):
 
         self.theme_mode = _CFG.get("theme", "dark") if _CFG.get("theme") in ("dark", "white") else "dark"
         self.simple_mode = bool(_CFG.get("simple_mode", False))
-        self.accent_color = str(_CFG.get("accent_color", "#4778F5"))
+        self.accent_color = str(_CFG.get("accent_color", "#7C3AED"))
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", self.accent_color):
-            self.accent_color = "#4778F5"
+            self.accent_color = "#7C3AED"
         self.current_image: str | None = None
         self.edited_image: str | None = None
         self.subject_source_image: str | None = None
@@ -3877,7 +3931,7 @@ class ImikeepWindow(QMainWindow):
 
         self.top_header = QFrame()
         self.top_header.setObjectName("CardPanel")
-        self.top_header.setFixedHeight(62)
+        self.top_header.setFixedHeight(52)
         th_lay = QHBoxLayout(self.top_header)
         th_lay.setContentsMargins(14, 8, 14, 8)
         th_lay.setSpacing(10)
@@ -3902,11 +3956,11 @@ class ImikeepWindow(QMainWindow):
         outer_lay.addWidget(self.top_header)
 
         body_lay = QHBoxLayout()
-        body_lay.setSpacing(12)
+        body_lay.setSpacing(8)
 
         self.tool_rail = QFrame()
         self.tool_rail.setObjectName("CardPanel")
-        self.tool_rail.setFixedWidth(136)
+        self.tool_rail.setFixedWidth(72)
         rail_lay = QVBoxLayout(self.tool_rail)
         rail_lay.setContentsMargins(8, 14, 8, 14)
         rail_lay.setSpacing(6)
@@ -3928,8 +3982,9 @@ class ImikeepWindow(QMainWindow):
             nb.setIconSize(QSize(20, 20))
             nb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             nb.setCheckable(True)
-            nb.setFixedSize(120, 44)
-            nb.setStyleSheet("QToolButton { text-align: left; padding-left: 10px; }")
+            nb.setFixedSize(58, 50)
+            nb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            nb.setStyleSheet("QToolButton { text-align: center; padding: 4px 2px; font-size: 8pt; }")
             nb.setCursor(Qt.PointingHandCursor)
             self.nav_group.addButton(nb, idx)
             rail_lay.addWidget(nb)
@@ -3969,7 +4024,7 @@ class ImikeepWindow(QMainWindow):
 
         self.inspector_card = QFrame()
         self.inspector_card.setObjectName("CardPanel")
-        self.inspector_card.setFixedWidth(392)
+        self.inspector_card.setFixedWidth(340)
         insp_outer = QVBoxLayout(self.inspector_card)
         insp_outer.setContentsMargins(14, 14, 14, 14)
         insp_outer.setSpacing(10)
@@ -4789,25 +4844,25 @@ class ImikeepWindow(QMainWindow):
         accent_hover = accent.lighter(112).name()
         accent_soft = accent.lighter(185).name()
         if self.theme_mode == "white":
-            bg_win, bg_card, border_card = "#F3F5F9", "#FFFFFF", "#E0E5ED"
-            bg_input, border_input = "#F7F9FC", "#D8DFE9"
-            text_primary, text_muted = "#202A3A", "#687589"
-            sec_btn, sec_hover = "#F4F6FA", "#E9EEF6"
-            selected_bg, selected_fg = accent_soft, accent.name()
-            nav_icon_col = "#526078"
+            bg_win, bg_card, border_card = "#F8F7FC", "#FFFFFF", "#DDD6EE"
+            bg_input, border_input = "#F1EEF9", "#DDD6EE"
+            text_primary, text_muted = "#18142B", "#5B5475"
+            sec_btn, sec_hover = "#EFEBF8", "#E7E0F3"
+            selected_bg, selected_fg = "#EDE5FA", "#5B21B6"
+            nav_icon_col = "#5B5475"
         else:
-            bg_win, bg_card, border_card = "#11151C", "#191F29", "#293342"
-            bg_input, border_input = "#131A24", "#303C4D"
-            text_primary, text_muted = "#EDF2F8", "#9AA8BA"
-            sec_btn, sec_hover = "#202936", "#2A3544"
-            selected_bg, selected_fg = accent.name(), "#FFFFFF"
-            nav_icon_col = "#B7C3D3"
+            bg_win, bg_card, border_card = "#11101A", "#1B1928", "#2E2942"
+            bg_input, border_input = "#0B0A12", "#2E2942"
+            text_primary, text_muted = "#F8FAFC", "#B4AECB"
+            sec_btn, sec_hover = "#302A45", "#3A3352"
+            selected_bg, selected_fg = "#35264F", "#F8FAFC"
+            nav_icon_col = "#C9C1D9"
 
         self.setStyleSheet(f"""
             QMainWindow {{ background: {bg_win}; }}
             QWidget {{ font-family: 'Segoe UI'; font-size: 10pt; }}
             QFrame#CardPanel {{
-                background: {bg_card}; border: 1px solid {border_card}; border-radius: 16px;
+                background: {bg_card}; border: 1px solid {border_card}; border-radius: 12px;
             }}
             QFrame#PromptCard {{
                 background: {bg_input}; border: 1px solid {border_input}; border-radius: 12px;
@@ -5332,10 +5387,16 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Selected model installed locally")
 
     def cancel_active_task(self):
-        if self.dl_worker and self.dl_worker.isRunning():
-            self.dl_worker.cancel()
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel()
+        if _safe_thread_running(self.dl_worker):
+            try:
+                self.dl_worker.cancel()
+            except RuntimeError:
+                pass
+        if _safe_thread_running(self.worker):
+            try:
+                self.worker.cancel()
+            except RuntimeError:
+                pass
         self.phase_badge.setText("Phase: Cancelling...")
 
     def open_photo(self):
@@ -5647,27 +5708,44 @@ class ImikeepWindow(QMainWindow):
         self.toast.show_message(f"Saved {os.path.basename(save_path)}")
 
     def closeEvent(self, event):
-        save_config({
-            "window_width": self.width(),
-            "window_height": self.height(),
-            "active_tab": self.inspector_stack.currentIndex(),
-            "theme": self.theme_mode,
-            "simple_mode": self.simple_mode,
-            "edit_strength": self.strength_slider.value(),
-            "output_size": self.viewport.dock_ar_combo.currentText(),
-            "selected_model_id": MODELS_CATALOG[self.model_combo.currentIndex()]["id"],
-            "face_lock_mode": self.face_lock_combo.currentData(),
-            "delete_cache_on_exit": self.delete_cache_cb.isChecked(),
-        })
-        if self.dl_worker and self.dl_worker.isRunning():
-            self.dl_worker.cancel()
-            self.dl_worker.wait(1500)
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel()
-            self.worker.wait(1500)
+        try:
+            save_config({
+                "window_width": self.width(),
+                "window_height": self.height(),
+                "active_tab": self.inspector_stack.currentIndex(),
+                "theme": self.theme_mode,
+                "simple_mode": self.simple_mode,
+                "edit_strength": self.strength_slider.value(),
+                "output_size": self.viewport.dock_ar_combo.currentText(),
+                "selected_model_id": MODELS_CATALOG[self.model_combo.currentIndex()]["id"],
+                "face_lock_mode": self.face_lock_combo.currentData(),
+                "delete_cache_on_exit": self.delete_cache_cb.isChecked(),
+            })
+        except (RuntimeError, AttributeError, IndexError):
+            pass
+
+        # A Qt deferred-delete can invalidate the Python wrapper while the attribute
+        # still exists. Validate before every QThread call to avoid Shiboken errors.
+        for worker in (self.dl_worker, self.worker):
+            if not _safe_thread_running(worker):
+                continue
+            try:
+                worker.cancel()
+                if not worker.wait(5000):
+                    event.ignore()
+                    self.status_label.setText(
+                        "A background task is still stopping. Please close again in a moment."
+                    )
+                    return
+            except RuntimeError:
+                continue
+
+        try:
+            self.ram_timer.stop()
+        except (RuntimeError, AttributeError):
+            pass
+
         if self.delete_cache_cb.isChecked() and MODELS_DIR.exists():
-            # Each model owns its own directory, including its local Hugging Face cache.
-            # Remove those directories independently; preserve shared app assets such as u2netp.onnx.
             for model in MODELS_CATALOG:
                 model_dir = model_storage_dir(model)
                 try:
@@ -5675,6 +5753,12 @@ class ImikeepWindow(QMainWindow):
                         shutil.rmtree(model_dir, ignore_errors=True)
                 except Exception:
                     pass
+            try:
+                shared_dir = MODELS_DIR / "_shared"
+                if shared_dir.exists() and shared_dir.resolve().parent == MODELS_DIR.resolve():
+                    shutil.rmtree(shared_dir, ignore_errors=True)
+            except Exception:
+                pass
         if SESSION_DIR.exists():
             shutil.rmtree(SESSION_DIR, ignore_errors=True)
         event.accept()
