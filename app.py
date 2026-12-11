@@ -979,12 +979,11 @@ class U2NetPOnnxSegmenter:
             if not os.path.isfile(self.model_path):
                 self._load_error = f"Model not found: {self.model_path}"
                 raise FileNotFoundError(self._load_error)
-            # Use the resolved ONNX path. The previous repository revision used
-            # readNetFromONNX(self.model_path); the later placeholder-path change
-            # caused U2-NetP to fail and silently fall back to GrabCut.
+            # Load the resolved ONNX model and let OpenCV select its default
+            # inference engine. OpenCV 5's new graph engine is CPU-native; calling
+            # setPreferableTarget(DNN_TARGET_CPU) can emit a misleading warning on
+            # CPU-only builds even though inference remains valid.
             net = cv2.dnn.readNetFromONNX(self.model_path)
-            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
             self._net = net
             return self._net
 
@@ -1559,6 +1558,26 @@ class NoWheelSlider(QSlider):
         event.ignore()
 
 
+class SimpleResetSlider(NoWheelSlider):
+    """Native-looking slider with an optional double-click reset value."""
+    doubleClicked = Signal()
+
+    def __init__(self, orientation=Qt.Horizontal, default_val: int = 0, parent=None):
+        super().__init__(orientation, parent)
+        self.default_val = int(default_val)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setToolTip("Drag to adjust | Double-click to reset")
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.setValue(self.default_val)
+            self.doubleClicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class GradientSlider(QSlider):
     doubleClicked = Signal()
 
@@ -1655,32 +1674,52 @@ class FilterCardButton(QToolButton):
 
 class WrappingPromptEdit(QPlainTextEdit):
     submitRequested = Signal()
+    heightAdjusted = Signal(int)
+    MIN_PROMPT_HEIGHT = 42
+    MAX_PROMPT_HEIGHT = 224
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWordWrapMode(self.wordWrapMode().WrapAtWordBoundaryOrAnywhere)
         self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.setPlaceholderText("Describe the change you want to make to this photo…")
-        self.setMinimumHeight(38)
-        self.setMaximumHeight(120)
+        self.setMinimumHeight(self.MIN_PROMPT_HEIGHT)
+        self.setMaximumHeight(self.MAX_PROMPT_HEIGHT)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # The field grows to show multi-line prompts. Scrolling is only needed
+        # after it reaches the sensible maximum height.
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.textChanged.connect(self._adjust_height_to_content)
-        self._adjust_height_to_content()
+        self.document().setDocumentMargin(4.0)
+        self._height_update_pending = False
+        self.textChanged.connect(self._schedule_height_adjustment)
+        self._schedule_height_adjustment()
+
+    def _schedule_height_adjustment(self):
+        if self._height_update_pending:
+            return
+        self._height_update_pending = True
+        QTimer.singleShot(0, self._adjust_height_to_content)
 
     def _adjust_height_to_content(self):
+        self._height_update_pending = False
         try:
-            doc_height = self.document().documentLayout().documentSize().height()
-            wanted = max(38, min(120, int(doc_height + 20)))
+            # Query after Qt has performed its text layout pass so wrapped lines
+            # are included, not only explicit newline characters.
+            layout = self.document().documentLayout()
+            doc_height = float(layout.documentSize().height())
+            wanted = int(doc_height + 18.5)
+            wanted = max(self.MIN_PROMPT_HEIGHT, min(self.MAX_PROMPT_HEIGHT, wanted))
             if self.height() != wanted:
                 self.setFixedHeight(wanted)
-        except (RuntimeError, AttributeError):
+                self.heightAdjusted.emit(wanted)
+        except (RuntimeError, AttributeError, TypeError, ValueError):
             pass
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._adjust_height_to_content()
+        # Width changes alter wrapping; recalculate after the resize is committed.
+        self._schedule_height_adjustment()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
@@ -2942,10 +2981,10 @@ class InteractiveViewport(QWidget):
         self._checker_pix: QPixmap | None = None
 
         self._is_processing = False
-        self._sweep_pos = 0.0
-        self._sweep_timer = QTimer(self)
-        self._sweep_timer.setInterval(16)
-        self._sweep_timer.timeout.connect(self._tick_sweep)
+        self._processing_angle = 0
+        self._processing_timer = QTimer(self)
+        self._processing_timer.setInterval(40)
+        self._processing_timer.timeout.connect(self._tick_processing_indicator)
 
         self._split_anim_timer = QTimer(self)
         self._split_anim_timer.setInterval(16)
@@ -3138,6 +3177,7 @@ class InteractiveViewport(QWidget):
         pic_lay.addLayout(prompt_row)
         pd_lay.addWidget(self.prompt_input_container)
         self.prompt_input.textChanged.connect(self._position_overlays)
+        self.prompt_input.heightAdjusted.connect(lambda _height: self._position_overlays())
 
         self.apply_theme("dark")
 
@@ -3521,18 +3561,18 @@ class InteractiveViewport(QWidget):
         self.update()
 
     def set_processing(self, active: bool):
-        self._is_processing = active
-        if active:
-            self._sweep_pos = 0.0
-            self._sweep_timer.start()
+        self._is_processing = bool(active)
+        if self._is_processing:
+            self._processing_angle = 0
+            self._processing_timer.start()
         else:
-            self._sweep_timer.stop()
+            self._processing_timer.stop()
         self.update()
 
-    def _tick_sweep(self):
-        self._sweep_pos += 0.018
-        if self._sweep_pos > 1.25:
-            self._sweep_pos = -0.25
+    def _tick_processing_indicator(self):
+        # Rotate a small progress ring in the status badge instead of sweeping
+        # a blue gradient across and obscuring the photograph.
+        self._processing_angle = (self._processing_angle + 18) % 360
         self.update()
 
     def set_images(self, orig_path: str | None, edit_path: str | None):
@@ -3640,10 +3680,13 @@ class InteractiveViewport(QWidget):
         # coordinate positioning is necessary (or allowed to drift out of sync).
         self.prompt_dock.show()
         self.prompt_dock.raise_()
+        self.update()
 
     def _get_drawn_rect(self, pix: QPixmap) -> QRectF:
         top_reserve = 58
-        bot_reserve = 128
+        dock = getattr(self, "prompt_dock", None)
+        # Keep the photo clear of the prompt dock as its editor grows with text.
+        bot_reserve = max(128, dock.height() + 22 if dock is not None else 128)
         pad_x = 34
         avail_w = max(10, self.width() - pad_x * 2)
         avail_h = max(10, self.height() - top_reserve - bot_reserve)
@@ -3769,14 +3812,47 @@ class InteractiveViewport(QWidget):
             p.drawEllipse(self._hover_pos, self.brush_radius, self.brush_radius)
 
         if self._is_processing:
-            sweep_x = target_rect.left() + target_rect.width() * self._sweep_pos
-            grad = QLinearGradient(sweep_x - 75, 0, sweep_x + 75, 0)
-            grad.setColorAt(0.0, QColor(99, 102, 241, 0))
-            grad.setColorAt(0.5, QColor(14, 165, 233, 90))
-            grad.setColorAt(1.0, QColor(99, 102, 241, 0))
-            p.fillRect(target_rect, QBrush(grad))
-            p.setPen(QPen(QColor("#38bdf8"), 2))
-            p.drawLine(int(sweep_x), int(target_rect.top()), int(sweep_x), int(target_rect.bottom()))
+            # Quiet active-state frame around the image. The image itself stays
+            # unobscured; progress is communicated by a compact glass badge.
+            accent = QColor(self.accent_color)
+            accent.setAlpha(175)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(accent, 1.6))
+            p.drawRoundedRect(target_rect.adjusted(1.5, 1.5, -1.5, -1.5), 9, 9)
+
+            badge_w, badge_h = 226.0, 46.0
+            badge_x = target_rect.center().x() - badge_w / 2.0
+            badge_x = max(10.0, min(self.width() - badge_w - 10.0, badge_x))
+            badge_y = max(12.0, target_rect.top() + 14.0)
+            badge_rect = QRectF(badge_x, badge_y, badge_w, badge_h)
+
+            if self.theme_mode == "white":
+                badge_fill = QColor(255, 255, 255, 242)
+                badge_border = QColor(148, 163, 184, 150)
+                primary_text = QColor("#111827")
+                secondary_text = QColor("#64748B")
+            else:
+                badge_fill = QColor(17, 20, 29, 238)
+                badge_border = QColor(255, 255, 255, 42)
+                primary_text = QColor("#F8FAFC")
+                secondary_text = QColor("#A1A1AA")
+
+            p.setPen(QPen(badge_border, 1.0))
+            p.setBrush(QBrush(badge_fill))
+            p.drawRoundedRect(badge_rect, 13, 13)
+
+            ring_rect = QRectF(badge_rect.left() + 14.0, badge_rect.top() + 13.0, 20.0, 20.0)
+            ring_pen = QPen(QColor(self.accent_color), 2.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(ring_pen)
+            p.drawArc(ring_rect, int(-self._processing_angle * 16), int(275 * 16))
+
+            p.setPen(primary_text)
+            p.setFont(QFont("Segoe UI", 9, QFont.DemiBold))
+            p.drawText(QPointF(badge_rect.left() + 44.0, badge_rect.top() + 21.0), "Applying your changes")
+            p.setPen(secondary_text)
+            p.setFont(QFont("Segoe UI", 8, QFont.Normal))
+            p.drawText(QPointF(badge_rect.left() + 44.0, badge_rect.top() + 35.0), "Your original photo stays untouched")
 
         p.restore()
         p.end()
@@ -4737,14 +4813,13 @@ class ImikeepWindow(QMainWindow):
 
         self.filter_intensity_lbl = QLabel("Filter Intensity: 100%")
         self.filter_intensity_lbl.setStyleSheet("font-size: 11px; font-weight: 700;")
-        self.filter_intensity_slider = GradientSlider(
-            stops=[(0.0, "#64748b"), (0.5, "#6366f1"), (1.0, "#ec4899")],
-            default_val=100,
-        )
+        self.filter_intensity_slider = SimpleResetSlider(Qt.Horizontal, default_val=100)
+        self.filter_intensity_slider.setObjectName("FilterIntensitySlider")
         self.filter_intensity_slider.setRange(0, 100)
         self.filter_intensity_slider.setValue(100)
+        self.filter_intensity_slider.setFixedHeight(24)
         self.filter_intensity_slider.valueChanged.connect(self._on_filter_intensity_changed)
-        self.filter_intensity_slider.doubleClicked.connect(lambda: self.toast.show_message("Reset Filter Intensity to 100%"))
+        self.filter_intensity_slider.doubleClicked.connect(lambda: self.toast.show_message("Filter intensity reset to 100%"))
 
         ib_lay.addWidget(self.filter_intensity_lbl)
         ib_lay.addWidget(self.filter_intensity_slider)
