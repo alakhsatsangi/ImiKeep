@@ -35,10 +35,10 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QDialog, QDialogButtonBox,
-    QLabel, QPushButton, QComboBox, QCheckBox, QSlider,
-    QFileDialog, QProgressBar, QFrame, QMessageBox, QSizePolicy, QColorDialog, QLineEdit,
+    QLabel, QPushButton, QComboBox, QSlider,
+    QFileDialog, QProgressBar, QFrame, QMessageBox, QSizePolicy, QLineEdit,
     QGraphicsOpacityEffect, QStackedWidget, QButtonGroup,
-    QScrollArea, QPlainTextEdit, QGridLayout, QToolButton, QListWidget, QListWidgetItem
+    QScrollArea, QPlainTextEdit, QGridLayout, QToolButton, QListWidget, QListWidgetItem, QMenu
 )
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -979,8 +979,12 @@ class U2NetPOnnxSegmenter:
             if not os.path.isfile(self.model_path):
                 self._load_error = f"Model not found: {self.model_path}"
                 raise FileNotFoundError(self._load_error)
-            net, device = load_universal_net("path/to/model.onnx")
-            print(f"Running inference on: {device}")
+            # Use the resolved ONNX path. The previous repository revision used
+            # readNetFromONNX(self.model_path); the later placeholder-path change
+            # caused U2-NetP to fail and silently fall back to GrabCut.
+            net = cv2.dnn.readNetFromONNX(self.model_path)
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
             self._net = net
             return self._net
 
@@ -1655,8 +1659,28 @@ class WrappingPromptEdit(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWordWrapMode(self.wordWrapMode().WrapAtWordBoundaryOrAnywhere)
+        self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.setPlaceholderText("Describe the change you want to make to this photo…")
-        self.setFixedHeight(30)
+        self.setMinimumHeight(38)
+        self.setMaximumHeight(120)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.textChanged.connect(self._adjust_height_to_content)
+        self._adjust_height_to_content()
+
+    def _adjust_height_to_content(self):
+        try:
+            doc_height = self.document().documentLayout().documentSize().height()
+            wanted = max(38, min(120, int(doc_height + 20)))
+            if self.height() != wanted:
+                self.setFixedHeight(wanted)
+        except (RuntimeError, AttributeError):
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._adjust_height_to_content()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
@@ -2445,6 +2469,20 @@ class EditWorker(QThread):
                 "photographed in the original scene; do not paste, duplicate or overlay facial "
                 "pixels. "
             )
+            # Reference-edit models use reference conditioning (-r), not the img2img --mask
+            # path. Preserve the hairstyle explicitly in the instruction when the user has
+            # not requested a hair edit; do not composite source-face pixels over the result.
+            lock_mode = getattr(self, "face_lock_mode", "face_hair")
+            if lock_mode == "face_hair" and not _prompt_targets_hair(self.prompt):
+                edit_instruction += (
+                    "Keep the original hairstyle unchanged: preserve hairline, parting, "
+                    "length, volume, curls, edges and the complete hair silhouette. "
+                )
+            elif lock_mode == "face_only" or _prompt_targets_hair(self.prompt):
+                edit_instruction += (
+                    "Preserve facial identity exactly, while allowing only the explicitly "
+                    "requested hairstyle change. "
+                )
             effective_prompt = (edit_instruction if self.face_lock else "Edit Picture 1. ") + self.prompt
             color_terms = re.findall(
                 r"\b(?:royal blue|sky blue|black|white|navy|blue|red|maroon|burgundy|green|olive|emerald|purple|lavender|pink|rose|yellow|mustard|orange|brown|tan|beige|cream|ivory|grey|gray|charcoal|silver|gold|teal|cyan|magenta)\b",
@@ -3002,8 +3040,20 @@ class InteractiveViewport(QWidget):
         hud_lay.addWidget(self.hud_clear)
         self.hud.hide()
 
-        # Floating Idea Pills Strip directly above the Prompt Dock (matches Final Design HTML)
-        self.ideas_strip = QWidget(self)
+        # One parent owns the idea chips and prompt controls. Moving the dock
+        # therefore moves the complete prompt workspace as a single unit.
+        self.prompt_dock = DraggableDock(self, "BottomPromptDock")
+        pd_lay = QVBoxLayout(self.prompt_dock)
+        pd_lay.setContentsMargins(10, 8, 10, 8)
+        pd_lay.setSpacing(6)
+
+        self.prompt_input_container = QFrame(self.prompt_dock)
+        self.prompt_input_container.setObjectName("PromptInputContainer")
+        pic_lay = QVBoxLayout(self.prompt_input_container)
+        pic_lay.setContentsMargins(0, 0, 0, 0)
+        pic_lay.setSpacing(6)
+
+        self.ideas_strip = QWidget(self.prompt_input_container)
         self.ideas_strip.setObjectName("WorkspaceIdeasStrip")
         ideas_lay = QHBoxLayout(self.ideas_strip)
         ideas_lay.setContentsMargins(0, 0, 0, 0)
@@ -3014,49 +3064,53 @@ class InteractiveViewport(QWidget):
             ib = QPushButton("✦ Idea")
             ib.setObjectName("IdeaChipBtn")
             ib.setFixedHeight(26)
+            ib.setMinimumWidth(0)
+            ib.setMaximumWidth(150)
+            ib.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             ib.setCursor(Qt.PointingHandCursor)
-            ideas_lay.addWidget(ib)
+            ideas_lay.addWidget(ib, 1)
             self.dock_idea_btns.append(ib)
-        ideas_lay.addStretch()
 
+        ideas_lay.addStretch(1)
         self.dock_shuffle_btn = QPushButton("Shuffle")
         self.dock_shuffle_btn.setObjectName("ShufflePillBtn")
         self.dock_shuffle_btn.setFixedHeight(26)
         self.dock_shuffle_btn.setCursor(Qt.PointingHandCursor)
-        self.dock_shuffle_btn.setToolTip("Show 4 new prompt ideas")
+        self.dock_shuffle_btn.setToolTip("Show four new prompt ideas")
         ideas_lay.addWidget(self.dock_shuffle_btn)
+        pic_lay.addWidget(self.ideas_strip)
 
-        # Unified Bottom Prompt Bar (matches Final Design HTML .prompt-dock)
-        self.prompt_dock = DraggableDock(self, "BottomPromptDock")
-        pd_lay = QHBoxLayout(self.prompt_dock)
-        pd_lay.setContentsMargins(9, 7, 9, 7)
-        pd_lay.setSpacing(7)
+        prompt_row = QHBoxLayout()
+        prompt_row.setContentsMargins(0, 0, 0, 0)
+        prompt_row.setSpacing(7)
 
         self.dock_grip = QLabel("::")
         self.dock_grip.setObjectName("DragGrip")
         self.dock_grip.setToolTip("Drag prompt bar")
         self.dock_grip.setCursor(Qt.OpenHandCursor)
 
-        self.prompt_input = WrappingPromptEdit()
-        self.prompt_input.setFixedHeight(30)
+        self.prompt_input = WrappingPromptEdit(self.prompt_input_container)
         self.prompt_input.submitRequested.connect(self.promptSubmitted.emit)
 
-        self.recent_combo = QComboBox()
-        self.recent_combo.setObjectName("RecentDockCombo")
-        self.recent_combo.setFixedWidth(96)
-        self.recent_combo.setFixedHeight(28)
-        self.recent_combo.setToolTip("Recent prompts")
+        self.recent_btn = QToolButton(self.prompt_input_container)
+        self.recent_btn.setObjectName("RecentPromptButton")
+        self.recent_btn.setArrowType(Qt.DownArrow)
+        self.recent_btn.setToolTip("Recent prompts")
+        self.recent_btn.setFixedSize(28, 30)
+        self.recent_btn.setPopupMode(QToolButton.InstantPopup)
+        self.recent_menu = QMenu(self.recent_btn)
+        self.recent_btn.setMenu(self.recent_menu)
 
         self.dock_ar_combo = QComboBox()
         self.dock_ar_combo.setObjectName("DockSizeCombo")
-        self.dock_ar_combo.setFixedHeight(28)
-        self.dock_ar_combo.setToolTip("Output Size")
+        self.dock_ar_combo.setFixedSize(112, 30)
+        self.dock_ar_combo.setToolTip("Output size")
         for ar_name in ASPECT_RATIOS:
             self.dock_ar_combo.addItem(ar_name)
 
         self.dock_crop_btn = QPushButton("Crop")
         self.dock_crop_btn.setObjectName("DockCropBtn")
-        self.dock_crop_btn.setFixedHeight(28)
+        self.dock_crop_btn.setFixedSize(58, 30)
         self.dock_crop_btn.setCheckable(True)
         self.dock_crop_btn.setCursor(Qt.PointingHandCursor)
         self.dock_crop_btn.setToolTip("Toggle interactive crop canvas (click again or press Enter to apply)")
@@ -3064,24 +3118,26 @@ class InteractiveViewport(QWidget):
 
         self.clear_prompt_btn = QPushButton("Clear")
         self.clear_prompt_btn.setObjectName("ClearPromptBtn")
-        self.clear_prompt_btn.setFixedHeight(28)
+        self.clear_prompt_btn.setFixedSize(54, 30)
         self.clear_prompt_btn.setCursor(Qt.PointingHandCursor)
         self.clear_prompt_btn.clicked.connect(self.prompt_input.clear)
 
         self.dock_run_btn = QPushButton("Generate")
         self.dock_run_btn.setObjectName("DockRunBtn")
-        self.dock_run_btn.setFixedHeight(30)
-        self.dock_run_btn.setMinimumWidth(104)
+        self.dock_run_btn.setFixedSize(104, 32)
         self.dock_run_btn.setCursor(Qt.PointingHandCursor)
         self.dock_run_btn.clicked.connect(self.promptSubmitted.emit)
 
-        pd_lay.addWidget(self.dock_grip)
-        pd_lay.addWidget(self.prompt_input, stretch=1)
-        pd_lay.addWidget(self.recent_combo)
-        pd_lay.addWidget(self.dock_ar_combo)
-        pd_lay.addWidget(self.dock_crop_btn)
-        pd_lay.addWidget(self.clear_prompt_btn)
-        pd_lay.addWidget(self.dock_run_btn)
+        prompt_row.addWidget(self.dock_grip)
+        prompt_row.addWidget(self.prompt_input, stretch=1)
+        prompt_row.addWidget(self.recent_btn)
+        prompt_row.addWidget(self.dock_ar_combo)
+        prompt_row.addWidget(self.dock_crop_btn)
+        prompt_row.addWidget(self.clear_prompt_btn)
+        prompt_row.addWidget(self.dock_run_btn)
+        pic_lay.addLayout(prompt_row)
+        pd_lay.addWidget(self.prompt_input_container)
+        self.prompt_input.textChanged.connect(self._position_overlays)
 
         self.apply_theme("dark")
 
@@ -3580,13 +3636,8 @@ class InteractiveViewport(QWidget):
             max_y = max(8, self.height() - self.prompt_dock.height() - 8)
             self.prompt_dock.move(max(8, min(max_x, self.prompt_dock.x())), max(8, min(max_y, self.prompt_dock.y())))
 
-        self.ideas_strip.setFixedWidth(dock_w)
-        self.ideas_strip.adjustSize()
-        ix = self.prompt_dock.x()
-        iy = max(56, self.prompt_dock.y() - self.ideas_strip.height() - 6)
-        self.ideas_strip.move(ix, iy)
-        self.ideas_strip.show()
-        self.ideas_strip.raise_()
+        # Ideas and prompt field are children of the same dock; no separate
+        # coordinate positioning is necessary (or allowed to drift out of sync).
         self.prompt_dock.show()
         self.prompt_dock.raise_()
 
@@ -3988,15 +4039,14 @@ def _safe_thread_running(worker) -> bool:
 class ImikeepWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Imikeep - Local AI Photo & Design Studio")
-        self.setWindowIcon(create_imikeep_icon(64))
+        self.setWindowTitle("Imikeep Studio")
         self.resize(int(_CFG.get("window_width", 1400)), int(_CFG.get("window_height", 880)))
+        self.setMinimumSize(1120, 700)
 
-        self.theme_mode = _CFG.get("theme", "dark") if _CFG.get("theme") in ("dark", "white") else "dark"
+        saved_theme = _CFG.get("theme", "dark")
+        self.theme_mode = "white" if saved_theme in ("white", "light") else "dark"
         self.simple_mode = bool(_CFG.get("simple_mode", False))
-        self.accent_color = str(_CFG.get("accent_color", "#F59E0B"))
-        if not re.fullmatch(r"#[0-9a-fA-F]{6}", self.accent_color):
-            self.accent_color = "#F59E0B"
+        self.accent_color = "#F59E0B" if self.theme_mode == "dark" else "#B45309"
         self.current_image: str | None = None
         self.edited_image: str | None = None
         self.subject_source_image: str | None = None
@@ -4030,106 +4080,97 @@ class ImikeepWindow(QMainWindow):
             self.engine_tag = "Instant Local Engine"
 
         central = QWidget()
+        central.setObjectName("AppRoot")
         self.setCentralWidget(central)
         outer_lay = QVBoxLayout(central)
-        outer_lay.setContentsMargins(12, 10, 12, 8)
-        outer_lay.setSpacing(10)
+        outer_lay.setContentsMargins(10, 8, 10, 7)
+        outer_lay.setSpacing(8)
 
+        # Top toolbar.
         self.top_header = QFrame()
-        self.top_header.setObjectName("CardPanel")
-        self.top_header.setFixedHeight(54)
+        self.top_header.setObjectName("TopChrome")
+        self.top_header.setFixedHeight(48)
         th_lay = QHBoxLayout(self.top_header)
-        th_lay.setContentsMargins(14, 8, 14, 8)
+        th_lay.setContentsMargins(12, 5, 12, 5)
         th_lay.setSpacing(8)
-
         self.logo_lbl = QLabel()
-        self.logo_lbl.setPixmap(create_imikeep_icon(24, self.accent_color).pixmap(24, 24))
-
+        self.logo_lbl.setFixedSize(24, 24)
         self.brand_lbl = QLabel("Imikeep Studio")
-        self.brand_lbl.setFont(QFont("Segoe UI", 13, QFont.Bold))
-
-        # Clean top header matching Final Design HTML
-
-        self.top_open_btn = QPushButton("Open Photo")
-        self.top_open_btn.setCursor(Qt.PointingHandCursor)
-        self.top_open_btn.clicked.connect(self.open_photo)
-
-        self.top_paste_btn = QPushButton("Paste")
-        self.top_paste_btn.setCursor(Qt.PointingHandCursor)
-        self.top_paste_btn.clicked.connect(self.paste_from_clipboard)
-
-        self.top_copy_btn = QPushButton("Copy")
-        self.top_copy_btn.setCursor(Qt.PointingHandCursor)
-        self.top_copy_btn.clicked.connect(self.copy_to_clipboard)
-
-        self.top_undo_btn = QPushButton("")
-        self.top_undo_btn.setFixedWidth(30)
-        self.top_undo_btn.setToolTip("Undo (Ctrl+Z)")
-        self.top_undo_btn.setCursor(Qt.PointingHandCursor)
-        self.top_undo_btn.clicked.connect(self.undo_edit)
-
-        self.top_redo_btn = QPushButton("")
-        self.top_redo_btn.setFixedWidth(30)
-        self.top_redo_btn.setToolTip("Redo (Ctrl+Y)")
-        self.top_redo_btn.setCursor(Qt.PointingHandCursor)
-        self.top_redo_btn.clicked.connect(self.redo_edit)
-
-        self.save_top_btn = QPushButton("Export Photo")
-        self.save_top_btn.setCursor(Qt.PointingHandCursor)
-        self.save_top_btn.clicked.connect(self.save_photo)
-
+        self.brand_lbl.setObjectName("BrandTitle")
+        self.brand_lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
         th_lay.addWidget(self.logo_lbl)
         th_lay.addWidget(self.brand_lbl)
         th_lay.addStretch()
-        th_lay.addWidget(self.top_open_btn)
-        th_lay.addWidget(self.top_paste_btn)
-        th_lay.addWidget(self.top_copy_btn)
-        th_lay.addWidget(self.top_undo_btn)
-        th_lay.addWidget(self.top_redo_btn)
-        th_lay.addWidget(self.save_top_btn)
+
+        self.top_open_btn = QPushButton("Open Photo")
+        self.top_open_btn.clicked.connect(self.open_photo)
+        self.top_paste_btn = QPushButton("Paste")
+        self.top_paste_btn.clicked.connect(self.paste_from_clipboard)
+        self.top_copy_btn = QPushButton("Copy")
+        self.top_copy_btn.clicked.connect(self.copy_to_clipboard)
+        self.top_undo_btn = QPushButton("↶")
+        self.top_undo_btn.setFixedWidth(32)
+        self.top_undo_btn.setToolTip("Undo (Ctrl+Z)")
+        self.top_undo_btn.clicked.connect(self.undo_edit)
+        self.top_redo_btn = QPushButton("↷")
+        self.top_redo_btn.setFixedWidth(32)
+        self.top_redo_btn.setToolTip("Redo (Ctrl+Y)")
+        self.top_redo_btn.clicked.connect(self.redo_edit)
+        self.save_top_btn = QPushButton("Export Photo")
+        self.save_top_btn.setObjectName("PrimaryAction")
+        self.save_top_btn.clicked.connect(self.save_photo)
+        for btn in (self.top_open_btn, self.top_paste_btn, self.top_copy_btn,
+                    self.top_undo_btn, self.top_redo_btn, self.save_top_btn):
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(30)
+            th_lay.addWidget(btn)
         outer_lay.addWidget(self.top_header)
 
+        # Left feature navigation rail — AI Studio, Tone, Filters, Cutout, Models.
         body_lay = QHBoxLayout()
-        body_lay.setSpacing(8)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(9)
 
         self.tool_rail = QFrame()
-        self.tool_rail.setObjectName("CardPanel")
-        self.tool_rail.setFixedWidth(68)
+        self.tool_rail.setObjectName("ToolRail")
+        self.tool_rail.setFixedWidth(74)
         rail_lay = QVBoxLayout(self.tool_rail)
         rail_lay.setContentsMargins(6, 10, 6, 10)
-        rail_lay.setSpacing(6)
+        rail_lay.setSpacing(8)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_btns = []
+        self.nav_icon_kinds = ["studio", "tone", "filters", "cutout", "settings"]
         nav_specs = [
-            ("Studio", "studio", 0),
-            ("Tone", "tone", 1),
-            ("Filters", "filters", 2),
-            ("Cutout", "cutout", 3),
-            ("Models", "settings", 4),
+            ("Studio", 0),
+            ("Tone", 1),
+            ("Filters", 2),
+            ("Cutout", 3),
+            ("Models", 4),
         ]
-        for label_txt, icon_kind, idx in nav_specs:
+        for (label_txt, idx), icon_kind in zip(nav_specs, self.nav_icon_kinds):
             nb = QToolButton()
+            nb.setObjectName("NavButton")
             nb.setText(label_txt)
             nb.setIcon(create_ui_icon(icon_kind, "#9CA3AF", 19))
             nb.setIconSize(QSize(19, 19))
             nb.setCheckable(True)
-            nb.setFixedSize(56, 52)
+            nb.setFixedSize(60, 58)
             nb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            nb.setStyleSheet("QToolButton { text-align: center; padding: 4px 2px; font-size: 8pt; font-weight: 700; }")
             nb.setCursor(Qt.PointingHandCursor)
+            nb.setToolTip(label_txt)
             self.nav_group.addButton(nb, idx)
-            rail_lay.addWidget(nb)
+            rail_lay.addWidget(nb, alignment=Qt.AlignHCenter)
             self.nav_btns.append(nb)
-
         saved_tab = int(_CFG.get("active_tab", 0))
         saved_tab = saved_tab if 0 <= saved_tab < len(self.nav_btns) else 0
         self.nav_btns[saved_tab].setChecked(True)
         self.nav_group.idClicked.connect(self.switch_inspector_page)
-        rail_lay.addStretch()
+        rail_lay.addStretch(1)
         body_lay.addWidget(self.tool_rail)
 
+        # Central image viewport.
         self.viewport = InteractiveViewport()
         self.viewport.fileDropped.connect(self.load_image_path)
         self.viewport.requestOpen.connect(self.open_photo)
@@ -4144,49 +4185,38 @@ class ImikeepWindow(QMainWindow):
         self.viewport.dock_ar_combo.currentTextChanged.connect(self._on_output_size_changed)
         self.viewport.dock_ar_combo.setEnabled(True)
         self.viewport.dock_crop_btn.setEnabled(False)
-
         self.viewport.hud_undo.clicked.connect(self.undo_edit)
         self.viewport.hud_redo.clicked.connect(self.redo_edit)
         self.viewport.hud_split.toggled.connect(self.toggle_split_compare)
         self.viewport.hud_hold.pressed.connect(lambda: self.viewport.set_force_original(True))
         self.viewport.hud_hold.released.connect(lambda: self.viewport.set_force_original(False))
         self.viewport.hud_clear.clicked.connect(self.clear_canvas)
-
         self._refresh_recent_combo()
-        self.viewport.recent_combo.currentIndexChanged.connect(self._pick_recent_prompt)
         body_lay.addWidget(self.viewport, stretch=1)
 
-        # 1st Right Fixed Sidebar: Feature Details Inspector
+        # Right feature inspector content; navigation is intentionally on the left.
         self.inspector_card = QFrame()
-        self.inspector_card.setObjectName("CardPanel")
-        self.inspector_card.setFixedWidth(326)
+        self.inspector_card.setObjectName("InspectorPanel")
+        self.inspector_card.setFixedWidth(340)
         insp_outer = QVBoxLayout(self.inspector_card)
-        insp_outer.setContentsMargins(0, 0, 0, 12)
-        insp_outer.setSpacing(10)
+        insp_outer.setContentsMargins(10, 0, 10, 10)
+        insp_outer.setSpacing(9)
 
         self.inspector_hdr_bar = QFrame()
         self.inspector_hdr_bar.setObjectName("InspectorHeaderBar")
-        self.inspector_hdr_bar.setFixedHeight(38)
+        self.inspector_hdr_bar.setFixedHeight(40)
         ih_lay = QHBoxLayout(self.inspector_hdr_bar)
-        ih_lay.setContentsMargins(12, 4, 10, 4)
-        self._tab_titles = ["AI Studio", "Tone & Light", "39 Film Filters", "Cutout & Crop", "9 Local Models"]
+        ih_lay.setContentsMargins(12, 4, 8, 4)
+        ih_lay.setSpacing(8)
+        self._tab_titles = ["AI Studio", "Tone & Light", "39 Film Filters", "Cutout & Crop", "Local Models & Settings"]
         self.inspector_title_lbl = QLabel(self._tab_titles[saved_tab])
-        self.inspector_title_lbl.setStyleSheet("font-size: 11px; font-weight: 800; letter-spacing: 0.3px;")
+        self.inspector_title_lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
         ih_lay.addWidget(self.inspector_title_lbl)
-        ih_lay.addStretch()
-        self.inspector_close_btn = QToolButton()
-        self.inspector_close_btn.setText("×")
-        self.inspector_close_btn.setToolTip("Collapse Inspector")
-        self.inspector_close_btn.setCursor(Qt.PointingHandCursor)
-        self.inspector_close_btn.setFixedSize(24, 24)
-        self.inspector_close_btn.setStyleSheet("QToolButton { border: none; border-radius: 6px; font-size: 14px; font-weight: 700; } QToolButton:hover { background: rgba(128,128,128,45); }")
-        self.inspector_close_btn.clicked.connect(lambda: self.inspector_card.setVisible(False))
-        ih_lay.addWidget(self.inspector_close_btn)
+        ih_lay.addStretch(1)
+        self.inspector_badge_lbl = QLabel("INSPECTOR")
+        self.inspector_badge_lbl.setObjectName("InspectorBadge")
+        ih_lay.addWidget(self.inspector_badge_lbl)
         insp_outer.addWidget(self.inspector_hdr_bar)
-
-        insp_content = QVBoxLayout()
-        insp_content.setContentsMargins(12, 0, 12, 0)
-        insp_content.setSpacing(10)
 
         self.inspector_stack = QStackedWidget()
         self.inspector_stack.addWidget(self._build_ai_studio_page())
@@ -4195,67 +4225,57 @@ class ImikeepWindow(QMainWindow):
         self.inspector_stack.addWidget(self._build_cutout_crop_page())
         self.inspector_stack.addWidget(self._build_settings_page())
         self.inspector_stack.setCurrentIndex(saved_tab)
-
         self.stack_opacity = QGraphicsOpacityEffect(self.inspector_stack)
         self.inspector_stack.setGraphicsEffect(self.stack_opacity)
         self.stack_fade_anim = QPropertyAnimation(self.stack_opacity, b"opacity", self)
-        self.stack_fade_anim.setDuration(220)
+        self.stack_fade_anim.setDuration(180)
         self.stack_fade_anim.setEasingCurve(QEasingCurve.OutCubic)
+        insp_outer.addWidget(self.inspector_stack, stretch=1)
+        body_lay.addWidget(self.inspector_card)
 
-        insp_content.addWidget(self.inspector_stack, stretch=1)
+        # Far-right history rail remains separate from the feature navigation.
+        self.history_rail = self._build_history_rail()
+        body_lay.addWidget(self.history_rail)
+        workspace_body = QWidget()
+        workspace_body.setObjectName("WorkspaceBody")
+        workspace_body.setLayout(body_lay)
+        outer_lay.addWidget(workspace_body, stretch=1)
 
-        prog_box = QFrame()
-        prog_box.setObjectName("PromptCard")
-        pb_lay = QVBoxLayout(prog_box)
-        pb_lay.setContentsMargins(10, 8, 10, 8)
-        pb_lay.setSpacing(6)
-
-        prog_top = QHBoxLayout()
-        prog_top.setSpacing(6)
+        # Compact task/status footer.
         self.phase_badge = QLabel("Phase: Idle")
-        self.phase_badge.setStyleSheet(
-            "background-color: #2A2E39; color: #38BDF8; border: 1px solid #323744; "
-            "border-radius: 999px; padding: 2px 8px; font-size: 10px; font-weight: 700;"
-        )
+        self.phase_badge.setObjectName("PhaseBadge")
+        self.status_label = QLabel("Ready. Open a photo or describe an edit.")
+        self.status_label.setMaximumWidth(440)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
         self.cancel_btn.setVisible(False)
         self.cancel_btn.clicked.connect(self.cancel_active_task)
-        prog_top.addWidget(self.phase_badge)
-        prog_top.addStretch()
-        prog_top.addWidget(self.cancel_btn)
-
-        self.status_label = QLabel("Ready. Open a photo or enter a prompt in the canvas dock.")
-        self.status_label.setWordWrap(True)
-
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        pb_lay.addLayout(prog_top)
-        pb_lay.addWidget(self.status_label)
-        pb_lay.addWidget(self.progress_bar)
-        insp_content.addWidget(prog_box)
-        insp_outer.addLayout(insp_content, stretch=1)
+        self.progress_bar.setFixedWidth(112)
 
-        body_lay.addWidget(self.inspector_card)
-
-        # 2nd Right Fixed Sidebar: Compact History Thumbnail Rail (68px)
-        self.history_rail = self._build_history_rail()
-        body_lay.addWidget(self.history_rail)
-        outer_lay.addLayout(body_lay, stretch=1)
-
-        self.footer_bar = QHBoxLayout()
+        self.footer_frame = QFrame()
+        self.footer_frame.setObjectName("StatusFooter")
+        self.footer_frame.setFixedHeight(36)
+        self.footer_bar = QHBoxLayout(self.footer_frame)
+        self.footer_bar.setContentsMargins(10, 3, 10, 3)
+        self.footer_bar.setSpacing(9)
         self.footer_res_lbl = QLabel("Canvas: Empty")
         self.footer_engine_lbl = QLabel(f"Engine: {self.engine_tag}")
-        self.footer_ram_lbl = QLabel(f"System RAM: {self.ram_gb} GB")
+        self.footer_ram_lbl = QLabel(f"RAM: {self.ram_gb} GB")
+        self.footer_bar.addWidget(self.phase_badge)
+        self.footer_bar.addWidget(self.status_label, stretch=1)
+        self.footer_bar.addWidget(self.progress_bar)
+        self.footer_bar.addWidget(self.cancel_btn)
+        self.footer_bar.addSpacing(5)
         self.footer_bar.addWidget(self.footer_res_lbl)
-        self.footer_bar.addStretch()
         self.footer_bar.addWidget(self.footer_engine_lbl)
-        self.footer_bar.addWidget(QLabel(" | "))
         self.footer_bar.addWidget(self.footer_ram_lbl)
-        outer_lay.addLayout(self.footer_bar)
+        outer_lay.addWidget(self.footer_frame)
 
         self.toast = ToastNotification(self)
+        self.setWindowIcon(create_imikeep_icon(64, self.accent_color))
 
         QShortcut(QKeySequence.Open, self, activated=self.open_photo)
         QShortcut(QKeySequence.Save, self, activated=self.save_photo)
@@ -4284,6 +4304,7 @@ class ImikeepWindow(QMainWindow):
         self.apply_theme()
         self.update_model_info()
         self._refresh_filter_previews()
+        self._populate_random_presets()
 
     def _restore_persisted_preferences(self):
         self.theme_dark_btn.setChecked(self.theme_mode == "dark")
@@ -4318,135 +4339,137 @@ class ImikeepWindow(QMainWindow):
             self.face_lock_combo.setCurrentIndex(idx_lock)
             self.face_lock_combo.blockSignals(False)
 
-        self.delete_cache_cb.setChecked(bool(_CFG.get("delete_cache_on_exit", False)))
 
     def _build_ai_studio_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(10)
 
-        hdr_row = QHBoxLayout()
-        self.p0_title = QLabel("Suggestions")
-        self.p0_title.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        self.shuffle_presets_btn = QPushButton("Shuffle Ideas")
-        self.shuffle_presets_btn.setCursor(Qt.PointingHandCursor)
-        self.shuffle_presets_btn.setToolTip("Show 4 new prompt ideas")
-        self.shuffle_presets_btn.clicked.connect(self._populate_random_presets)
-        hdr_row.addWidget(self.p0_title)
-        hdr_row.addStretch()
-        hdr_row.addWidget(self.shuffle_presets_btn)
-        lay.addLayout(hdr_row)
+        strength_box = QFrame()
+        strength_box.setObjectName("PromptCard")
+        strength_lay = QVBoxLayout(strength_box)
+        strength_lay.setContentsMargins(12, 10, 12, 10)
+        strength_lay.setSpacing(9)
 
-        self.preset_grid = QGridLayout()
-        self.preset_grid.setSpacing(6)
-        self.preset_btns: list[QPushButton] = []
-        self._preset_slots = [None] * 4
-        for idx in range(4):
-            pbtn = QPushButton("")
-            pbtn.setCursor(Qt.PointingHandCursor)
-            pbtn.setMinimumHeight(34)
-            self.preset_grid.addWidget(pbtn, idx // 2, idx % 2)
-            self.preset_btns.append(pbtn)
-        self._populate_random_presets()
-        lay.addLayout(self.preset_grid)
-
+        strength_top = QHBoxLayout()
         self.strength_label = QLabel("Edit Strength: 55%")
-        lay.addWidget(self.strength_label)
+        self.strength_label.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        strength_top.addWidget(self.strength_label)
+        strength_top.addStretch(1)
+        strength_lay.addLayout(strength_top)
 
         self.strength_slider = GradientSlider(
-            [(0.0, "#38bdf8"), (0.5, "#6366f1"), (1.0, "#a855f7")],
-            default_val=55
+            [(0.0, "#60A5FA"), (0.5, "#F59E0B"), (1.0, "#D97706")],
+            default_val=55,
         )
         self.strength_slider.setRange(20, 95)
         self.strength_slider.setValue(55)
         self.strength_slider.valueChanged.connect(self._on_strength_changed)
-        lay.addWidget(self.strength_slider)
+        strength_lay.addWidget(self.strength_slider)
 
-        lock_row = QHBoxLayout()
-        lock_lbl = QLabel("Identity Lock:")
+        lock_lbl = QLabel("Identity Protection Lock")
+        lock_lbl.setObjectName("FieldLabel")
+        strength_lay.addWidget(lock_lbl)
         self.face_lock_combo = QComboBox()
         self.face_lock_combo.addItem("Face + Hair (Recommended)", "face_hair")
         self.face_lock_combo.addItem("Face Only (Allow Hair Edit)", "face_only")
         self.face_lock_combo.addItem("Off (Full Frame Edit)", "off")
         self.face_lock_combo.setToolTip(
-            "Face + Hair locks your face and hair (auto-relaxes to Face Only when your prompt edits hair); "
-            "Off edits the whole frame using Edit Strength."
+            "Face + Hair protects facial identity and the hair silhouette. Face Only allows hairstyle edits. "
+            "Off applies edits to the full frame."
         )
         self.face_lock_combo.currentIndexChanged.connect(
             lambda _i: save_config({"face_lock_mode": self.face_lock_combo.currentData()})
         )
-        lock_row.addWidget(lock_lbl)
-        lock_row.addWidget(self.face_lock_combo, stretch=1)
-        lay.addLayout(lock_row)
+        strength_lay.addWidget(self.face_lock_combo)
+        lay.addWidget(strength_box)
 
-        self.quick_hdr = QLabel("1-Click Local Studio Tools")
-        self.quick_hdr.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        lay.addWidget(self.quick_hdr)
-
+        quick_box = QFrame()
+        quick_box.setObjectName("PromptCard")
+        quick_lay = QVBoxLayout(quick_box)
+        quick_lay.setContentsMargins(12, 10, 12, 10)
+        quick_lay.setSpacing(8)
+        quick_hdr = QLabel("1-Click Studio Tools")
+        quick_hdr.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        quick_lay.addWidget(quick_hdr)
         q_grid = QGridLayout()
-        q_grid.setSpacing(6)
+        q_grid.setContentsMargins(0, 0, 0, 0)
+        q_grid.setHorizontalSpacing(8)
+        q_grid.setVerticalSpacing(8)
         quick_specs = [
             ("Portrait Lens Blur", "lens_blur"),
-            ("2x Upscale", "upscale"),
+            ("2× Upscale", "upscale"),
             ("Skin Smooth", "skin_smooth"),
             ("Relight Warm", "relight_warm"),
         ]
         for idx, (q_label, q_code) in enumerate(quick_specs):
             qb = QPushButton(q_label)
-            qb.setMinimumHeight(38)
+            qb.setMinimumHeight(36)
             qb.setCursor(Qt.PointingHandCursor)
             qb.clicked.connect(lambda _c=False, tool=q_code: self.run_quick_tool(tool))
             q_grid.addWidget(qb, idx // 2, idx % 2)
             self._action_buttons.append(qb)
-        lay.addLayout(q_grid)
+        quick_lay.addLayout(q_grid)
+        lay.addWidget(quick_box)
 
-        history_hdr = QLabel("Previous AI Generations")
-        history_hdr.setFont(QFont("Segoe UI", 10, QFont.Bold))
-        lay.addWidget(history_hdr)
-        self.ai_generation_list = QListWidget()
-        self.ai_generation_list.setMinimumHeight(112)
-        self.ai_generation_list.setMaximumHeight(156)
-        self.ai_generation_list.setIconSize(QSize(64, 54))
-        self.ai_generation_list.setToolTip("Double-click a generation to preview it. Select one and restore it to the canvas.")
-        self.ai_generation_list.itemDoubleClicked.connect(self._preview_selected_generation)
-        lay.addWidget(self.ai_generation_list)
-        gen_actions = QHBoxLayout()
-        self.preview_generation_btn = QPushButton("Preview")
-        self.restore_generation_btn = QPushButton("Restore to Canvas")
-        self.preview_generation_btn.clicked.connect(self._preview_selected_generation)
-        self.restore_generation_btn.clicked.connect(self._restore_selected_generation)
-        gen_actions.addWidget(self.preview_generation_btn)
-        gen_actions.addWidget(self.restore_generation_btn)
-        lay.addLayout(gen_actions)
+        # Prompt starters remain at the bottom and show six choices at once.
+        suggestions_box = QFrame()
+        suggestions_box.setObjectName("PromptCard")
+        suggestions_lay = QVBoxLayout(suggestions_box)
+        suggestions_lay.setContentsMargins(12, 10, 12, 10)
+        suggestions_lay.setSpacing(8)
+        suggestions_header = QHBoxLayout()
+        suggestions_title = QLabel("Prompt Suggestions")
+        suggestions_title.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        self.shuffle_presets_btn = QPushButton("↻")
+        self.shuffle_presets_btn.setFixedSize(28, 26)
+        self.shuffle_presets_btn.setToolTip("Refresh six prompt suggestions")
+        self.shuffle_presets_btn.clicked.connect(self._populate_random_presets)
+        suggestions_header.addWidget(suggestions_title)
+        suggestions_header.addStretch(1)
+        suggestions_header.addWidget(self.shuffle_presets_btn)
+        suggestions_lay.addLayout(suggestions_header)
 
-        lay.addStretch()
+        self.ai_suggestions_grid = QGridLayout()
+        self.ai_suggestions_grid.setContentsMargins(0, 0, 0, 0)
+        self.ai_suggestions_grid.setHorizontalSpacing(8)
+        self.ai_suggestions_grid.setVerticalSpacing(7)
+        self.ai_suggestion_btns: list[QPushButton] = []
+        for idx in range(6):
+            btn = QPushButton("Suggestion")
+            btn.setObjectName("AISuggestionButton")
+            btn.setMinimumHeight(36)
+            btn.setMaximumHeight(44)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, b=btn: self._apply_ai_studio_suggestion(b))
+            self.ai_suggestions_grid.addWidget(btn, idx // 2, idx % 2)
+            self.ai_suggestion_btns.append(btn)
+        suggestions_lay.addLayout(self.ai_suggestions_grid)
+        lay.addStretch(1)
+        lay.addWidget(suggestions_box)
         return page
 
+    def _apply_ai_studio_suggestion(self, button: QPushButton):
+        prompt = button.toolTip().strip()
+        if not prompt:
+            return
+        self.viewport.prompt_input.setPlainText(prompt)
+        self.viewport.prompt_input.setFocus()
+        self.toast.show_message("Suggestion added to prompt")
+
+    def _populate_ai_studio_suggestions(self):
+        buttons = getattr(self, "ai_suggestion_btns", [])
+        if not buttons:
+            return
+        ideas = random.sample(PROMPT_IDEAS_POOL, min(len(buttons), len(PROMPT_IDEAS_POOL)))
+        for button, (label_txt, full_prompt) in zip(buttons, ideas):
+            button.setText(label_txt)
+            button.setToolTip(full_prompt)
+
     def _refresh_ai_generation_history(self):
-        if not hasattr(self, "ai_generation_list"):
-            return
-        self.ai_generation_list.clear()
-        source = self.current_image
-        if not source:
-            self.preview_generation_btn.setEnabled(False)
-            self.restore_generation_btn.setEnabled(False)
-            return
-        entries = [x for x in self.ai_generation_history if x.get("source") == source and Path(x.get("path", "")).exists()]
-        for entry in reversed(entries[-12:]):
-            path = entry["path"]
-            item = QListWidgetItem(
-                QIcon(QPixmap(path).scaled(64, 54, Qt.KeepAspectRatio, Qt.SmoothTransformation)),
-                time.strftime("%H:%M:%S", time.localtime(entry.get("created", time.time())))
-            )
-            item.setData(Qt.UserRole, path)
-            item.setToolTip(path)
-            self.ai_generation_list.addItem(item)
-        has_items = self.ai_generation_list.count() > 0
-        self.preview_generation_btn.setEnabled(has_items)
-        self.restore_generation_btn.setEnabled(has_items)
-
-
+        # Generation snapshots are shown in the far-right History rail, not in AI Studio.
+        return
 
     def _record_ai_generation(self, path: str, source: str | None):
         if not source or not Path(path).exists():
@@ -4484,7 +4507,7 @@ class ImikeepWindow(QMainWindow):
 
     def _build_history_rail(self) -> QFrame:
         rail = QFrame()
-        rail.setObjectName("CardPanel")
+        rail.setObjectName("HistoryRail")
         rail.setFixedWidth(68)
         lay = QVBoxLayout(rail)
         lay.setContentsMargins(6, 10, 6, 10)
@@ -4590,29 +4613,30 @@ class ImikeepWindow(QMainWindow):
         dock_btns = getattr(self.viewport, "dock_idea_btns", [])
         if not hasattr(self, "_dock_preset_slots"):
             self._dock_preset_slots = [None] * len(dock_btns)
-        for idx, (btn, (label_txt, full_prompt)) in enumerate(zip(self.preset_btns, chosen)):
-            btn.setText(label_txt)
+
+        for idx, (btn, (label_txt, full_prompt)) in enumerate(zip(dock_btns, chosen)):
+            btn.setText(f"✦ {label_txt}")
             btn.setToolTip(full_prompt)
-            if self._preset_slots[idx] is not None:
-                btn.clicked.disconnect(self._preset_slots[idx])
-            slot = lambda _c=False, pr=full_prompt: self.viewport.prompt_input.setPlainText(pr)
-            self._preset_slots[idx] = slot
+            if idx < len(self._dock_preset_slots) and self._dock_preset_slots[idx] is not None:
+                try:
+                    btn.clicked.disconnect(self._dock_preset_slots[idx])
+                except (RuntimeError, TypeError):
+                    pass
+            slot = lambda _c=False, pr=full_prompt: self._set_prompt_from_idea(pr)
+            self._dock_preset_slots[idx] = slot
             btn.clicked.connect(slot)
 
-            if idx < len(dock_btns):
-                db = dock_btns[idx]
-                db.setText(f"✦ {label_txt}")
-                db.setToolTip(full_prompt)
-                if self._dock_preset_slots[idx] is not None:
-                    db.clicked.disconnect(self._dock_preset_slots[idx])
-                self._dock_preset_slots[idx] = slot
-                db.clicked.connect(slot)
+        self._populate_ai_studio_suggestions()
+
+    def _set_prompt_from_idea(self, prompt: str):
+        self.viewport.prompt_input.setPlainText(prompt)
+        self.viewport.prompt_input.setFocus()
 
     def _build_tone_adjust_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(10)
 
         title = QLabel("Tone & Light Adjustments")
         title.setFont(QFont("Segoe UI", 13, QFont.Bold))
@@ -4630,8 +4654,8 @@ class ImikeepWindow(QMainWindow):
         inner = QWidget()
         inner.setStyleSheet("background: transparent;")
         s_lay = QVBoxLayout(inner)
-        s_lay.setContentsMargins(0, 2, 6, 2)
-        s_lay.setSpacing(5)
+        s_lay.setContentsMargins(4, 8, 8, 8)
+        s_lay.setSpacing(10)
 
         self.tone_sliders = {}
         tone_specs = [
@@ -4688,8 +4712,8 @@ class ImikeepWindow(QMainWindow):
     def _build_filters_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(10)
 
         title = QLabel("Creative & Film Filters")
         title.setFont(QFont("Segoe UI", 13, QFont.Bold))
@@ -4708,8 +4732,8 @@ class ImikeepWindow(QMainWindow):
         intensity_box = QFrame()
         intensity_box.setObjectName("PromptCard")
         ib_lay = QVBoxLayout(intensity_box)
-        ib_lay.setContentsMargins(10, 8, 10, 8)
-        ib_lay.setSpacing(5)
+        ib_lay.setContentsMargins(12, 10, 12, 10)
+        ib_lay.setSpacing(9)
 
         self.filter_intensity_lbl = QLabel("Filter Intensity: 100%")
         self.filter_intensity_lbl.setStyleSheet("font-size: 11px; font-weight: 700;")
@@ -4735,8 +4759,9 @@ class ImikeepWindow(QMainWindow):
         f_container = QWidget()
         f_container.setStyleSheet("background: transparent;")
         f_grid = QGridLayout(f_container)
-        f_grid.setContentsMargins(0, 2, 4, 4)
-        f_grid.setSpacing(8)
+        f_grid.setContentsMargins(4, 4, 6, 6)
+        f_grid.setHorizontalSpacing(10)
+        f_grid.setVerticalSpacing(10)
 
         self.filter_group = QButtonGroup(self)
         self.filter_group.setExclusive(True)
@@ -4783,14 +4808,14 @@ class ImikeepWindow(QMainWindow):
         scroll.setStyleSheet("background: transparent;")
 
         outer_page_lay = QVBoxLayout(page)
-        outer_page_lay.setContentsMargins(0, 0, 0, 0)
+        outer_page_lay.setContentsMargins(12, 10, 12, 10)
         outer_page_lay.addWidget(scroll)
 
         inner = QWidget()
         inner.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(0, 0, 4, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(10)
 
         title = QLabel("Cutout, Smart Brush & Crop")
         title.setFont(QFont("Segoe UI", 13, QFont.Bold))
@@ -4806,15 +4831,16 @@ class ImikeepWindow(QMainWindow):
         brush_box = QFrame()
         brush_box.setObjectName("PromptCard")
         bb_lay = QVBoxLayout(brush_box)
-        bb_lay.setContentsMargins(10, 8, 10, 8)
-        bb_lay.setSpacing(6)
+        bb_lay.setContentsMargins(12, 10, 12, 10)
+        bb_lay.setSpacing(9)
 
         bb_hdr = QLabel("Smart Object Brush (Auto-detects touched object):")
         bb_hdr.setStyleSheet("font-size: 11px; font-weight: 700;")
         bb_lay.addWidget(bb_hdr)
 
         brush_btn_grid = QGridLayout()
-        brush_btn_grid.setSpacing(5)
+        brush_btn_grid.setHorizontalSpacing(9)
+        brush_btn_grid.setVerticalSpacing(9)
         self.brush_restore_btn = QPushButton("Smart Keep")
         self.brush_erase_btn = QPushButton("Smart Remove")
         self.simple_restore_btn = QPushButton("Simple Keep")
@@ -4861,20 +4887,26 @@ class ImikeepWindow(QMainWindow):
         bb_lay.addLayout(bb_act_row)
         lay.addWidget(brush_box)
 
-        bg_lbl = QLabel("Replace Background With:")
-        bg_lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        lay.addWidget(bg_lbl)
+        bg_hdr = QHBoxLayout()
+        bg_lbl = QLabel("Background Colors")
+        bg_lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        bg_hdr.addWidget(bg_lbl)
+        bg_hdr.addStretch()
+        lay.addLayout(bg_hdr)
 
+        # Color-only swatches: no visible preset names or text labels.
         bg_grid = QGridLayout()
-        bg_grid.setSpacing(5)
-        for idx, (b_name, b_param, c1, c2) in enumerate(BACKDROP_PRESETS):
-            btn = QPushButton(f"  {b_name}")
-            btn.setIcon(create_swatch_icon(c1, c2, 15))
-            btn.setIconSize(QSize(15, 15))
-            btn.setMinimumHeight(31)
+        bg_grid.setSpacing(6)
+        for idx, (_b_name, b_param, c1, c2) in enumerate(BACKDROP_PRESETS):
+            btn = QPushButton()
+            btn.setObjectName("BackdropSwatch")
+            btn.setIcon(create_swatch_icon(c1, c2, 28))
+            btn.setIconSize(QSize(28, 28))
+            btn.setFixedSize(44, 36)
             btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip("Apply background color")
             btn.clicked.connect(lambda _c=False, bp=b_param: self.run_quick_tool("replace_bg", bp))
-            bg_grid.addWidget(btn, idx // 2, idx % 2)
+            bg_grid.addWidget(btn, idx // 5, idx % 5)
             self._action_buttons.append(btn)
         lay.addLayout(bg_grid)
 
@@ -4888,8 +4920,8 @@ class ImikeepWindow(QMainWindow):
         crop_box = QFrame()
         crop_box.setObjectName("PromptCard")
         cb_lay = QVBoxLayout(crop_box)
-        cb_lay.setContentsMargins(10, 8, 10, 8)
-        cb_lay.setSpacing(6)
+        cb_lay.setContentsMargins(12, 10, 12, 10)
+        cb_lay.setSpacing(9)
 
         crop_hdr = QLabel("Locked Crop Canvas & Expand:")
         crop_hdr.setStyleSheet("font-size: 11px; font-weight: 700;")
@@ -4953,7 +4985,7 @@ class ImikeepWindow(QMainWindow):
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(10)
 
         title = QLabel("Settings & Local Models")
@@ -4964,7 +4996,7 @@ class ImikeepWindow(QMainWindow):
         ui_box.setObjectName("PromptCard")
         ui_lay = QVBoxLayout(ui_box)
         ui_lay.setContentsMargins(10, 10, 10, 10)
-        ui_lay.setSpacing(8)
+        ui_lay.setSpacing(10)
 
         ui_hdr = QLabel("Appearance & Workspace")
         ui_hdr.setFont(QFont("Segoe UI", 11, QFont.Bold))
@@ -4975,7 +5007,7 @@ class ImikeepWindow(QMainWindow):
         self.theme_dark_btn = QPushButton("Dark")
         self.theme_dark_btn.setCheckable(True)
         self.theme_dark_btn.setChecked(True)
-        self.theme_white_btn = QPushButton("White")
+        self.theme_white_btn = QPushButton("Light")
         self.theme_white_btn.setCheckable(True)
 
         self.theme_btn_group = QButtonGroup(self)
@@ -4991,16 +5023,6 @@ class ImikeepWindow(QMainWindow):
         theme_row.addWidget(self.theme_dark_btn)
         theme_row.addWidget(self.theme_white_btn)
         ui_lay.addLayout(theme_row)
-
-        accent_row = QHBoxLayout()
-        accent_lbl = QLabel("Accent colour:")
-        self.accent_btn = QPushButton("Choose colour")
-        self.accent_btn.setCursor(Qt.PointingHandCursor)
-        self.accent_btn.clicked.connect(self.choose_accent_color)
-        accent_row.addWidget(accent_lbl)
-        accent_row.addStretch()
-        accent_row.addWidget(self.accent_btn)
-        ui_lay.addLayout(accent_row)
 
         mode_row = QHBoxLayout()
         mode_lbl = QLabel("Control Labels:")
@@ -5051,32 +5073,26 @@ class ImikeepWindow(QMainWindow):
         self.folder_btn.clicked.connect(self.change_models_folder)
         lay.addWidget(self.folder_btn)
 
-        self.delete_cache_cb = QCheckBox("Delete downloaded model cache on exit")
-        self.delete_cache_cb.setChecked(False)
-        self.delete_cache_cb.toggled.connect(lambda c: save_config({"delete_cache_on_exit": bool(c)}))
-        lay.addWidget(self.delete_cache_cb)
-
         lay.addStretch()
         return page
 
     def switch_inspector_page(self, idx: int):
-        if hasattr(self, "inspector_card"):
-            self.inspector_card.setVisible(True)
+        if not (0 <= idx < self.inspector_stack.count()):
+            return
+        self.inspector_card.setVisible(True)
         save_config({"active_tab": int(idx)})
         if idx != 3:
             if self.viewport.brush_mode != "off":
                 self._set_mask_brush_mode("off")
             if self.viewport.crop_active:
                 self.viewport.cancel_crop_mode()
-        if hasattr(self, "inspector_title_lbl") and hasattr(self, "_tab_titles") and 0 <= idx < len(self._tab_titles):
-            self.inspector_title_lbl.setText(self._tab_titles[idx])
+        self.inspector_title_lbl.setText(self._tab_titles[idx])
         self.inspector_stack.setCurrentIndex(idx)
+        for i, button in enumerate(self.nav_btns):
+            button.setChecked(i == idx)
         self.stack_fade_anim.stop()
-        self.stack_fade_anim.setStartValue(0.30)
+        self.stack_fade_anim.setStartValue(0.55)
         self.stack_fade_anim.setEndValue(1.0)
-        for nb, ikind in zip(self.nav_btns, ("studio", "tone", "filters", "cutout", "settings")):
-            col = self.accent_color if nb.isChecked() else ("#4B5563" if self.theme_mode == "white" else "#9CA3AF")
-            nb.setIcon(create_ui_icon(ikind, col, 19))
         self.stack_fade_anim.start()
 
     def toggle_user_mode(self):
@@ -5114,146 +5130,185 @@ class ImikeepWindow(QMainWindow):
         save_config({"selected_model_id": m["id"]})
         self.update_model_info()
 
-    def choose_accent_color(self):
-        chosen = QColorDialog.getColor(QColor(self.accent_color), self, "Choose Imikeep accent colour")
-        if chosen.isValid():
-            self.accent_color = chosen.name().upper()
-            save_config({"accent_color": self.accent_color})
-            self.apply_theme()
-            self.toast.show_message("Accent colour updated")
-
     def set_theme(self, mode: str):
-        self.theme_mode = "white" if mode == "white" else "dark"
+        self.theme_mode = "white" if mode in ("white", "light") else "dark"
+        self.accent_color = "#B45309" if self.theme_mode == "white" else "#F59E0B"
         save_config({"theme": self.theme_mode})
         self.theme_dark_btn.setChecked(self.theme_mode == "dark")
         self.theme_white_btn.setChecked(self.theme_mode == "white")
         self.apply_theme()
 
     def apply_theme(self):
-        accent = QColor(self.accent_color)
-        accent_hover = accent.darker(112).name()
-        r, g, b, _ = accent.getRgb()
+        # Fixed Lumina Darkroom Pro palette from HTML Design 3.
         if self.theme_mode == "white":
-            bg_win, bg_card, border_card = "#F4F5F7", "#FFFFFF", "#D1D5DB"
-            bg_input, border_input = "#EAECEF", "#D1D5DB"
-            text_primary, text_muted = "#111827", "#4B5563"
-            sec_btn, sec_hover = "#EAECEF", "#E1E4E8"
-            selected_bg = f"rgba({r}, {g}, {b}, 34)"
-            selected_fg = "#111827"
+            bg = "#F4F5F7"
+            surface = "#FFFFFF"
+            elevated = "#EAECEF"
+            primary = "#B45309"
+            primary_hover = "#92400E"
             primary_fg = "#FFFFFF"
-            nav_icon_col = "#4B5563"
+            secondary = "#2563EB"
+            accent = "#0284C7"
+            text_primary = "#111827"
+            text_muted = "#4B5563"
+            border = "#D1D5DB"
+            stage = "#E6E8EC"
         else:
-            bg_win, bg_card, border_card = "#15171D", "#20232B", "#323744"
-            bg_input, border_input = "#2A2E39", "#323744"
-            text_primary, text_muted = "#E5E7EB", "#9CA3AF"
-            sec_btn, sec_hover = "#2A2E39", "#343947"
-            selected_bg = f"rgba({r}, {g}, {b}, 34)"
-            selected_fg = "#E5E7EB"
+            bg = "#15171D"
+            surface = "#20232B"
+            elevated = "#2A2E39"
+            primary = "#F59E0B"
+            primary_hover = "#D97706"
             primary_fg = "#111827"
-            nav_icon_col = "#9CA3AF"
+            secondary = "#60A5FA"
+            accent = "#38BDF8"
+            text_primary = "#E5E7EB"
+            text_muted = "#9CA3AF"
+            border = "#323744"
+            stage = "#0F1116"
 
+        self.accent_color = primary
         self.setStyleSheet(f"""
-            QMainWindow {{ background: {bg_win}; }}
-            QWidget {{ font-family: 'Segoe UI'; font-size: 9.5pt; }}
-            QFrame#CardPanel {{
-                background: {bg_card}; border: 1px solid {border_card}; border-radius: 10px;
+            QMainWindow, QWidget#AppRoot {{ background: {bg}; color: {text_primary}; }}
+            QWidget {{ font-family: 'Segoe UI'; font-size: 9pt; color: {text_primary}; }}
+            QFrame#TopChrome, QFrame#InspectorPanel, QFrame#ToolRail,
+            QFrame#HistoryRail, QFrame#CardPanel {{
+                background: {surface}; border: 1px solid {border};
             }}
+            QFrame#TopChrome {{ border-top: 0; border-left: 0; border-right: 0; }}
+            QFrame#InspectorPanel {{ border-top: 0; border-right: 0; border-bottom: 0; }}
+            QFrame#ToolRail {{ border-top: 0; border-left: 0; border-bottom: 0; }}
+            QFrame#HistoryRail {{ border-top: 0; border-right: 0; border-bottom: 0; }}
             QFrame#PromptCard {{
-                background: {bg_input}; border: 1px solid {border_input}; border-radius: 9px;
+                background: {elevated}; border: 1px solid {border}; border-radius: 9px;
             }}
             QFrame#InspectorHeaderBar {{
-                background: {bg_input}; border-bottom: 1px solid {border_card};
-                border-top-left-radius: 10px; border-top-right-radius: 10px;
+                background: {elevated}; border: 0; border-bottom: 1px solid {border};
             }}
+            QFrame#InspectorTabs {{ background: {surface}; border: 0; border-bottom: 1px solid {border}; }}
+            QFrame#StatusFooter {{ background: {surface}; border: 0; border-top: 1px solid {border}; }}
+            QFrame#PromptInputContainer {{ background: transparent; border: 0; }}
+            QLabel#InspectorBadge {{ color: {text_muted}; font-size: 8px; font-weight: 800; letter-spacing: 0.7px; }}
+            QToolButton#NavButton {{
+                background: {elevated}; color: {text_muted}; border: 1px solid {border};
+                border-radius: 8px; padding: 4px 2px; font-size: 8pt; font-weight: 700;
+            }}
+            QToolButton#NavButton:hover {{ background: {surface}; border-color: {primary}; }}
+            QToolButton#NavButton:checked {{ background: rgba(96,165,250,0.15); color: {text_primary}; border: 1px solid {secondary}; }}
+            QToolButton#RecentPromptButton {{ padding: 3px; min-width: 26px; max-width: 28px; }}
+            QToolButton#RecentPromptButton::menu-indicator {{ image: none; }}
+            QPushButton#AISuggestionButton {{ text-align: left; padding: 6px 8px; }}
+            QMenu {{ background: {surface}; color: {text_primary}; border: 1px solid {border}; padding: 4px; }}
+            QMenu::item {{ padding: 7px 12px; border-radius: 5px; }}
+            QMenu::item:selected {{ background: {elevated}; color: {text_primary}; }}
             QLabel {{ color: {text_primary}; border: none; background: transparent; }}
-            QCheckBox {{ color: {text_primary}; spacing: 8px; font-size: 9.5pt; }}
+            QLabel#PrivacyPill {{
+                color: {text_muted}; border: 1px solid {border}; border-radius: 9px;
+                padding: 3px 7px; font-size: 8px; font-weight: 800;
+            }}
+            QLabel#FieldLabel {{ color: {text_muted}; font-size: 8.5pt; font-weight: 700; }}
+            QLabel#SuggestionText {{
+                color: {text_primary}; font-size: 9pt; line-height: 1.35;
+            }}
+            QLabel#PhaseBadge {{
+                color: {secondary}; background: {surface}; border: 1px solid {border};
+                border-radius: 9px; padding: 2px 7px; font-size: 8px; font-weight: 800;
+            }}
             QPushButton, QToolButton {{
-                background: {sec_btn}; color: {text_primary}; border: 1px solid {border_input};
-                border-radius: 8px; padding: 6px 10px; font-size: 9pt; font-weight: 600;
+                background: {elevated}; color: {text_primary}; border: 1px solid {border};
+                border-radius: 7px; padding: 5px 9px; font-size: 8.5pt; font-weight: 600;
             }}
             QPushButton:hover, QToolButton:hover {{
-                background: {sec_hover}; border: 1px solid {accent.name()};
+                background: {surface}; border-color: {primary};
             }}
-            QPushButton:pressed, QToolButton:pressed {{ background: {selected_bg}; }}
+            QPushButton:pressed, QToolButton:pressed {{ background: {elevated}; }}
             QPushButton:checked, QToolButton:checked {{
-                background: {selected_bg}; color: {selected_fg}; border: 1px solid {accent.name()};
+                background: rgba(96,165,250,0.15); color: {text_primary}; border: 1px solid {secondary};
             }}
             QPushButton:disabled, QToolButton:disabled {{
-                color: {text_muted}; background: {bg_input}; border-color: {border_card};
+                color: {text_muted}; background: {elevated}; border-color: {border};
             }}
+            QPushButton#PrimaryAction {{
+                background: {primary}; color: {primary_fg}; border: 1px solid {primary};
+                font-weight: 800;
+            }}
+            QPushButton#PrimaryAction:hover {{ background: {primary_hover}; border-color: {primary_hover}; }}
             QComboBox, QLineEdit, QPlainTextEdit, QListWidget {{
-                background: {bg_input}; color: {text_primary}; border: 1px solid {border_input};
-                border-radius: 8px; padding: 6px 9px;
-                selection-background-color: {accent.name()}; selection-color: {primary_fg};
+                background: {elevated}; color: {text_primary}; border: 1px solid {border};
+                border-radius: 7px; padding: 5px 8px;
+                selection-background-color: {primary}; selection-color: {primary_fg};
             }}
             QComboBox QAbstractItemView {{
-                background: {bg_card}; color: {text_primary}; border: 1px solid {border_card};
-                selection-background-color: {accent.name()}; selection-color: {primary_fg};
+                background: {surface}; color: {text_primary}; border: 1px solid {border};
+                selection-background-color: {primary}; selection-color: {primary_fg};
             }}
             QScrollArea {{ border: none; background: transparent; }}
-            QProgressBar {{
-                background: {bg_input}; border: 1px solid {border_input}; border-radius: 6px;
-                height: 8px; text-align: center; color: {text_primary}; font-size: 8pt;
+            QScrollBar:vertical, QScrollBar:horizontal {{
+                width: 0px; height: 0px; background: transparent;
             }}
-            QProgressBar::chunk {{ background: {accent.name()}; border-radius: 5px; }}
-            QSlider::groove:horizontal {{ height: 4px; background: {border_input}; border-radius: 2px; }}
+            QProgressBar {{
+                background: {elevated}; border: 1px solid {border}; border-radius: 4px;
+                height: 7px; text-align: center; color: {text_primary}; font-size: 7pt;
+            }}
+            QProgressBar::chunk {{ background: {primary}; border-radius: 4px; }}
+            QSlider::groove:horizontal {{ height: 4px; background: {border}; border-radius: 2px; }}
             QSlider::handle:horizontal {{
                 width: 13px; margin: -5px 0; border-radius: 6px;
-                background: #FFFFFF; border: 2px solid {accent.name()};
+                background: {surface}; border: 2px solid {primary};
             }}
             QToolTip {{
-                color: {text_primary}; background: {bg_card}; border: 1px solid {border_card}; padding: 6px;
+                color: {text_primary}; background: {surface}; border: 1px solid {border}; padding: 5px;
             }}
         """)
 
+        # Hide all scrollbars while retaining wheel/trackpad scrolling where needed.
+        for area in self.findChildren(QScrollArea):
+            area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        for listing in self.findChildren(QListWidget):
+            listing.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
         primary_btn_css = (
-            f"QPushButton {{ background: {accent.name()}; color: {primary_fg}; border: 1px solid {accent.name()}; "
-            f"font-weight: 700; font-size: 9.5pt; padding: 7px 13px; border-radius: 8px; }} "
-            f"QPushButton:hover {{ background: {accent_hover}; border-color: {accent_hover}; }}"
+            f"QPushButton {{ background: {primary}; color: {primary_fg}; border: 1px solid {primary}; "
+            f"font-weight: 800; font-size: 8.5pt; padding: 6px 11px; border-radius: 7px; }} "
+            f"QPushButton:hover {{ background: {primary_hover}; border-color: {primary_hover}; }}"
         )
         self.save_top_btn.setStyleSheet(primary_btn_css)
         self._primary_btn_css = primary_btn_css
         for widget in (
             self.commit_tone_btn, self.commit_filter_btn, self.remove_bg_btn,
-            self.apply_brush_cutout_btn, self.apply_crop_btn,
+            self.apply_brush_cutout_btn, self.apply_crop_btn, self.dl_model_btn,
         ):
             widget.setStyleSheet(primary_btn_css)
-        self.update_model_info()
         self.cancel_btn.setStyleSheet(
-            "QPushButton { background: #B83C49; color: white; border: none; "
-            "font-weight: 700; border-radius: 8px; padding: 6px 11px; }"
+            "QPushButton { background: #B83C49; color: #FFFFFF; border: none; "
+            "font-weight: 700; border-radius: 7px; padding: 5px 10px; }"
         )
-        self.status_label.setStyleSheet(f"color: {text_muted}; font-size: 8.5pt;")
+        self.status_label.setStyleSheet(f"color: {text_muted}; font-size: 8pt;")
         self.hw_label.setStyleSheet(
-            f"background: {bg_input}; color: {text_primary}; padding: 10px; "
-            "border-radius: 9px; font-size: 8.5pt;"
+            f"background: {elevated}; color: {text_primary}; padding: 8px; "
+            f"border: 1px solid {border}; border-radius: 8px; font-size: 8pt;"
         )
-        self.model_info.setStyleSheet(f"color: {text_muted}; font-size: 8.5pt;")
+        self.model_info.setStyleSheet(f"color: {text_muted}; font-size: 8pt;")
         for fl in (self.footer_res_lbl, self.footer_engine_lbl, self.footer_ram_lbl):
-            fl.setStyleSheet(f"color: {text_muted}; font-size: 8.5pt;")
+            fl.setStyleSheet(f"color: {text_muted}; font-size: 8pt;")
         if hasattr(self, "history_rail_title"):
-            self.history_rail_title.setStyleSheet(f"color: {text_muted}; font-size: 8pt; font-weight: 800; letter-spacing: 0.6px;")
-        if hasattr(self, "accent_btn"):
-            self.accent_btn.setStyleSheet(
-                f"QPushButton {{ background: {accent.name()}; color: {primary_fg}; "
-                f"border: 1px solid {accent.name()}; border-radius: 8px; padding: 6px 11px; font-weight: 700; }}"
+            self.history_rail_title.setStyleSheet(
+                f"color: {text_muted}; font-size: 8px; font-weight: 800; letter-spacing: 0.7px;"
             )
-        if hasattr(self, "logo_lbl"):
-            self.logo_lbl.setPixmap(create_imikeep_icon(24, self.accent_color).pixmap(24, 24))
-        self.setWindowIcon(create_imikeep_icon(64, self.accent_color))
-
-        for nb, ikind in zip(self.nav_btns, ("studio", "tone", "filters", "cutout", "settings")):
-            nb.setIcon(create_ui_icon(ikind, accent.name() if nb.isChecked() else nav_icon_col, 19))
-        if hasattr(self, "top_open_btn"):
-            self.top_open_btn.setIcon(create_ui_icon("open", nav_icon_col, 15))
-            self.top_paste_btn.setIcon(create_ui_icon("paste", nav_icon_col, 15))
-            self.top_copy_btn.setIcon(create_ui_icon("copy", nav_icon_col, 15))
-            self.top_undo_btn.setIcon(create_ui_icon("undo", nav_icon_col, 15))
-            self.top_redo_btn.setIcon(create_ui_icon("redo", nav_icon_col, 15))
-        for fb in self.filter_thumbs.values():
-            fb.apply_theme(self.theme_mode, self.accent_color)
-        self.viewport.apply_theme(self.theme_mode, self.accent_color)
-        self.toast.apply_theme(self.theme_mode, self.accent_color)
+        if hasattr(self, "history_rail_list"):
+            self.history_rail_list.setStyleSheet(f"""
+                QListWidget {{ border: none; background: transparent; padding: 0px; outline: none; }}
+                QListWidget::item {{ border-radius: 9px; padding: 2px; margin: 1px 0; border: 1.5px solid transparent; }}
+                QListWidget::item:selected {{ border: 1.5px solid {primary}; background: rgba(245,158,11,0.12); }}
+                QListWidget::item:hover {{ border: 1.5px solid {primary}; }}
+            """)
+        self.logo_lbl.setPixmap(create_imikeep_icon(22, primary).pixmap(22, 22))
+        self.setWindowIcon(create_imikeep_icon(64, primary))
+        self.viewport.apply_theme(self.theme_mode, primary)
+        self.toast.apply_theme(self.theme_mode, primary)
+        self.update_model_info()
 
     def _update_ram_footer(self):
         vm = psutil.virtual_memory()
@@ -5262,18 +5317,24 @@ class ImikeepWindow(QMainWindow):
         self.footer_ram_lbl.setText(f"RAM: {used_gb}/{tot_gb} GB ({int(vm.percent)}%)")
 
     def _refresh_recent_combo(self):
-        rc = self.viewport.recent_combo
-        rc.blockSignals(True)
-        rc.clear()
-        rc.addItem("Recent...")
-        for item in self.recent_prompts[:3]:
-            rc.addItem(item)
-        rc.blockSignals(False)
+        menu = self.viewport.recent_menu
+        menu.clear()
+        recent = [p for p in self.recent_prompts[:3] if isinstance(p, str) and p.strip()]
+        if not recent:
+            empty_action = menu.addAction("No recent prompts")
+            empty_action.setEnabled(False)
+            return
+        for prompt in recent:
+            action = menu.addAction(prompt)
+            action.setToolTip(prompt)
+            action.triggered.connect(lambda _checked=False, value=prompt: self._pick_recent_prompt(value))
 
-    def _pick_recent_prompt(self, idx: int):
-        if idx > 0:
-            self.viewport.prompt_input.setPlainText(self.viewport.recent_combo.itemText(idx))
-            self.viewport.recent_combo.setCurrentIndex(0)
+    def _pick_recent_prompt(self, prompt: str | int):
+        if isinstance(prompt, int):
+            return
+        if prompt:
+            self.viewport.prompt_input.setPlainText(prompt)
+            self.viewport.prompt_input.setFocus()
 
     def _record_recent_prompt(self, prompt_txt: str):
         p = sanitize_prompt(prompt_txt)
@@ -6037,7 +6098,6 @@ class ImikeepWindow(QMainWindow):
                 "output_size": self.viewport.dock_ar_combo.currentText(),
                 "selected_model_id": MODELS_CATALOG[self.model_combo.currentIndex()]["id"],
                 "face_lock_mode": self.face_lock_combo.currentData(),
-                "delete_cache_on_exit": self.delete_cache_cb.isChecked(),
             })
         except (RuntimeError, AttributeError, IndexError):
             pass
@@ -6063,20 +6123,6 @@ class ImikeepWindow(QMainWindow):
         except (RuntimeError, AttributeError):
             pass
 
-        if self.delete_cache_cb.isChecked() and MODELS_DIR.exists():
-            for model in MODELS_CATALOG:
-                model_dir = model_storage_dir(model)
-                try:
-                    if model_dir.exists() and model_dir.resolve().parent == MODELS_DIR.resolve():
-                        shutil.rmtree(model_dir, ignore_errors=True)
-                except Exception:
-                    pass
-            try:
-                shared_dir = MODELS_DIR / "_shared"
-                if shared_dir.exists() and shared_dir.resolve().parent == MODELS_DIR.resolve():
-                    shutil.rmtree(shared_dir, ignore_errors=True)
-            except Exception:
-                pass
         if SESSION_DIR.exists():
             shutil.rmtree(SESSION_DIR, ignore_errors=True)
         event.accept()
