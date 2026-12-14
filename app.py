@@ -5,7 +5,8 @@ import re
 import json
 import time
 import struct
-import socket
+import urllib.error
+import urllib.request
 import shutil
 import logging
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 import shiboken6
 
 os.environ["HF_HUB_VERBOSITY"] = "error"
+os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
 import psutil
@@ -47,7 +49,10 @@ SESSION_DIR = BASE_DIR / ".imikeep_session"
 CONFIG_FILE = BASE_DIR / "imikeep_config.json"
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
-LLM_ONLY_ARCHITECTURES = {"qwen3", "qwen2", "qwen", "llama", "gemma", "gemma2", "mistral", "phi3", "phi2"}
+LLM_ONLY_ARCHITECTURES = {
+    "qwen3", "qwen2", "qwen", "qwen2vl", "qwen2_vl", "qwen2.5-vl", "qwen2_5_vl",
+    "llama", "gemma", "gemma2", "mistral", "phi3", "phi2"
+}
 
 
 def load_config() -> dict:
@@ -88,80 +93,80 @@ MODELS_CATALOG = [
     {
         "id": "sd15-q4",
         "min_ram": 8,
-        "simple_name": "Lite AI (8 GB+ RAM - ~1.1 GB)",
-        "name": "SD 1.5 Realistic Q4_K_M (8 GB+ RAM - ~1.1 GB)",
+        "simple_name": "Lite AI (8 GB+ RAM - ~1.6 GB)",
+        "name": "Stable Diffusion 1.5 Q4_0 (8 GB+ RAM - ~1.6 GB)",
         "repo": "second-state/stable-diffusion-v1-5-GGUF",
-        "size": "~1.1 GB",
+        "size": "~1.6 GB",
         "license": "CreativeML Open RAIL-M",
         "desc": "Lightweight single-file diffusion model for 8 GB RAM laptops and fast local runs.",
         "files": [
             {
                 "role": "diffusion",
                 "repo": "second-state/stable-diffusion-v1-5-GGUF",
-                "filename": "stable-diffusion-v1-5-pruned-emaonly-Q4_K_M.gguf",
-                "match_tokens": ["stable-diffusion-v1-5", ".gguf"],
+                "filename": "stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf",
+                "match_tokens": ["stable-diffusion-v1-5", "q4_0", ".gguf"],
             },
         ]
     },
     {
         "id": "dreamshaper-8-q4",
         "min_ram": 8,
-        "simple_name": "Artistic Lite AI (8 GB+ RAM - ~1.1 GB)",
-        "name": "DreamShaper 8 Photoreal Q4_K_M (8 GB+ RAM - ~1.1 GB)",
-        "repo": "second-state/DreamShaper-8-GGUF",
-        "size": "~1.1 GB",
+        "simple_name": "Artistic Lite AI (8 GB+ RAM - ~1.7 GB)",
+        "name": "DreamShaper 8 LCM Q5_1 (8 GB+ RAM - ~1.7 GB)",
+        "repo": "acojaco/dreamshaper-lcm-gguf",
+        "size": "~1.7 GB",
         "license": "CreativeML Open RAIL-M",
-        "desc": "Stylized and photorealistic single-file SD 1.5 fine-tune with rich lighting and detail.",
+        "desc": "DreamShaper 8 LCM single-file model for stable-diffusion.cpp; use the LCM sampler at low CFG.",
         "files": [
             {
                 "role": "diffusion",
-                "repo": "second-state/DreamShaper-8-GGUF",
-                "filename": "dreamshaper_8-Q4_K_M.gguf",
-                "match_tokens": ["dreamshaper", ".gguf"],
+                "repo": "acojaco/dreamshaper-lcm-gguf",
+                "filename": "LCM_DreamShaper_v8-q5_1.gguf",
+                "match_tokens": ["lcm_dreamshaper_v8", "q5_1", ".gguf"],
             },
         ]
     },
     {
         "id": "sdxl-lightning-q4",
-        "min_ram": 12,
-        "simple_name": "Fast Portrait AI (12 GB+ RAM - ~3.6 GB)",
-        "name": "SDXL Lightning 4-Step Q4_K_M (12 GB+ RAM - ~3.6 GB)",
-        "repo": "gpustack/SDXL-Lightning-GGUF",
-        "size": "~3.6 GB",
-        "license": "OpenRAIL++",
-        "desc": "4-step fast high-resolution portrait & scene diffusion for 12-16 GB RAM PCs.",
-        "files": [
-            {
-                "role": "diffusion",
-                "repo": "gpustack/SDXL-Lightning-GGUF",
-                "filename": "sdxl_lightning_4step-Q4_K_M.gguf",
-                "match_tokens": ["sdxl_lightning", "4step", ".gguf"],
-            },
-        ]
-    },
-    {
-        "id": "sd35-medium-q4",
         "min_ram": 16,
-        "simple_name": "Crisp Detail AI (16 GB+ RAM - ~3.8 GB)",
-        "name": "SD 3.5 Medium Q4_K_M (16 GB+ RAM - ~3.8 GB)",
-        "repo": "city96/stable-diffusion-3.5-medium-gguf",
-        "size": "~3.8 GB",
-        "license": "Stability Community",
-        "desc": "Modern MMDiT architecture with strong typography, composition, and natural color balance.",
+        "simple_name": "Fast Portrait AI (16 GB+ RAM - ~4.4 GB)",
+        "name": "SDXL Lightning 4-Step Q4_0 + Encoders (16 GB+ RAM - ~4.4 GB)",
+        "repo": "mzwing/SDXL-Lightning-GGUF",
+        "size": "~4.4 GB (diffusion + CLIP-L + CLIP-G + VAE)",
+        "license": "OpenRAIL++",
+        "desc": "Stable-diffusion.cpp SDXL Lightning diffusion GGUF with its required SDXL text encoders and VAE.",
         "files": [
             {
                 "role": "diffusion",
-                "repo": "city96/stable-diffusion-3.5-medium-gguf",
-                "filename": "sd3.5_medium-Q4_K_M.gguf",
-                "match_tokens": ["sd3.5", "medium", ".gguf"],
+                "repo": "mzwing/SDXL-Lightning-GGUF",
+                "filename": "sdxl_lightning_4step.q4_0.gguf",
+                "match_tokens": ["sdxl_lightning_4step", "q4_0", ".gguf"],
+            },
+            {
+                "role": "clip_l",
+                "repo": "HyperX-Sentience/SDXL-GGUF",
+                "filename": "clip/sdxl_clip_l.safetensors",
+                "match_tokens": ["sdxl_clip_l", ".safetensors"],
+            },
+            {
+                "role": "clip_g",
+                "repo": "HyperX-Sentience/SDXL-GGUF",
+                "filename": "clip/sdxl_clip_g.safetensors",
+                "match_tokens": ["sdxl_clip_g", ".safetensors"],
+            },
+            {
+                "role": "vae",
+                "repo": "HyperX-Sentience/SDXL-GGUF",
+                "filename": "vae/sdxl_vae.safetensors",
+                "match_tokens": ["sdxl_vae", ".safetensors"],
             },
         ]
     },
     {
         "id": "z-image-turbo-q4",
         "min_ram": 16,
-        "simple_name": "Photoreal Fast AI (16 GB+ RAM - ~3.2-5.4 GB)",
-        "name": "Z-Image Turbo GGUF (16 GB+ RAM - ~3.2-5.4 GB)",
+        "simple_name": "Photoreal Fast AI (16 GB+ RAM - ~6.7 GB)",
+        "name": "Z-Image Turbo GGUF (16 GB+ RAM - ~6.7 GB)",
         "repo": "leejet/Z-Image-Turbo-GGUF",
         "size": "~6.7 GB (diffusion + VAE + text encoder)",
         "license": "Apache 2.0",
@@ -175,16 +180,17 @@ MODELS_CATALOG = [
             },
             {
                 "role": "vae",
-                "repo": "Comfy-Org/Lumina_Image_2.0_Repackaged",
+                "repo": "Comfy-Org/Z-Image-Turbo",
                 "filename": "split_files/vae/ae.safetensors",
+                "local_filename": "split_files/vae/z_image_turbo_ae.safetensors",
                 "match_tokens": ["ae", ".safetensors"],
             },
             {
                 "role": "llm",
-                "repo": "unsloth/Qwen3-4B-GGUF",
-                "filename": "Qwen3-4B-Q4_K_M.gguf",
-                "shared_key": "qwen3-4b-q4km",
-                "match_tokens": ["qwen3", ".gguf"],
+                "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+                "filename": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+                "shared_key": "qwen3-4b-instruct-2507-q4km",
+                "match_tokens": ["qwen3-4b-instruct-2507", "q4_k_m", ".gguf"],
             },
         ]
     },
@@ -206,7 +212,7 @@ MODELS_CATALOG = [
             },
             {
                 "role": "vae",
-                "repo": "Comfy-Org/flux2-dev",
+                "repo": "Comfy-Org/Flux-2-Dev",
                 "filename": "split_files/vae/flux2-vae.safetensors",
                 "match_tokens": ["vae", ".safetensors"],
             },
@@ -221,11 +227,11 @@ MODELS_CATALOG = [
     },
     {
         "id": "qwen-image-edit-q4",
-        "min_ram": 24,
-        "simple_name": "Instruction Edit AI (24 GB+ RAM - ~6.8 GB)",
-        "name": "Qwen-Image-Edit Q4_K_M (24 GB+ RAM - ~6.8 GB)",
+        "min_ram": 40,
+        "simple_name": "Instruction Edit Pro (40 GB+ RAM - ~19 GB)",
+        "name": "Qwen-Image-Edit 2509 Q4_K_M + Vision Stack (40 GB+ RAM - ~19 GB)",
         "repo": "unsloth/Qwen-Image-Edit-2509-GGUF",
-        "size": "~8.2 GB",
+        "size": "~19.1 GB (diffusion + VAE + Qwen2.5-VL + vision projector)",
         "license": "Apache 2.0",
         "desc": "Dedicated instruction-following photo editor for object, outfit, and scene edits.",
         "files": [
@@ -237,7 +243,7 @@ MODELS_CATALOG = [
             },
             {
                 "role": "vae",
-                "repo": "Comfy-Org/Qwen-Image_ComfyUI",
+                "repo": "Comfy-Org/Qwen-Image",
                 "filename": "split_files/vae/qwen_image_vae.safetensors",
                 "match_tokens": ["qwen_image_vae", ".safetensors"],
             },
@@ -273,7 +279,7 @@ MODELS_CATALOG = [
             },
             {
                 "role": "vae",
-                "repo": "Comfy-Org/flux2-dev",
+                "repo": "Comfy-Org/Flux-2-Dev",
                 "filename": "split_files/vae/flux2-vae.safetensors",
                 "match_tokens": ["vae", ".safetensors"],
             },
@@ -532,11 +538,20 @@ def is_safe_image_path(path_str: str | None) -> bool:
         return False
 
 
-def has_internet_connection(timeout: float = 2.5) -> bool:
+def has_internet_connection(timeout: float = 4.0) -> bool:
+    """Probe Hugging Face over HTTP(S), honoring configured system proxy settings."""
+    request = urllib.request.Request(
+        "https://huggingface.co/",
+        headers={"User-Agent": "ImiKeep/Model-Connectivity-Check"},
+        method="HEAD",
+    )
     try:
-        with socket.create_connection(("huggingface.co", 443), timeout=timeout):
+        with urllib.request.urlopen(request, timeout=timeout):
             return True
-    except OSError:
+    except urllib.error.HTTPError:
+        # Any HTTP response proves DNS, TLS and routing work; the download may still be denied.
+        return True
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return False
 
 
@@ -811,11 +826,15 @@ def _find_matching_local_file(
 
     tokens = [token.lower() for token in match_tokens if token]
     if tokens:
+        token_matches = []
         for path in model_dir.rglob("*"):
             if _is_valid_role_candidate(path, role):
                 low = path.name.lower()
                 if all(token in low for token in tokens):
-                    return path
+                    token_matches.append(path)
+        # Never choose the first local quantization variant by filesystem order.
+        if len(token_matches) == 1:
+            return token_matches[0]
     return None
 
 
@@ -852,10 +871,12 @@ def get_model_paths(model_info: dict) -> dict:
             matched = shared_path if _is_valid_role_candidate(shared_path, role) else _find_legacy_shared_component(item, role)
             paths[role] = matched if matched is not None else shared_path
             continue
+        local_relative = item.get("local_filename", item["filename"])
+        local_tokens = [] if item.get("local_filename") else item.get("match_tokens", [])
         matched = _find_matching_local_file(
-            role, item["filename"], item.get("match_tokens", []), model_dir
+            role, local_relative, local_tokens, model_dir
         )
-        paths[role] = matched if matched is not None else (model_dir / item["filename"])
+        paths[role] = matched if matched is not None else (model_dir / local_relative)
     return paths
 
 
@@ -869,7 +890,7 @@ def get_model_install_status(model_info: dict) -> tuple[bool, list[str]]:
         role = f["role"]
         p = paths[role]
         if not _is_valid_role_candidate(p, role):
-            missing.append(Path(f["filename"]).name)
+            missing.append(Path(f.get("local_filename", f["filename"])).name)
     return (len(missing) == 0), missing
 
 
@@ -1676,13 +1697,13 @@ class WrappingPromptEdit(QPlainTextEdit):
     submitRequested = Signal()
     heightAdjusted = Signal(int)
     MIN_PROMPT_HEIGHT = 42
-    MAX_PROMPT_HEIGHT = 224
+    MAX_PROMPT_HEIGHT = 320
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWordWrapMode(self.wordWrapMode().WrapAtWordBoundaryOrAnywhere)
         self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
-        self.setPlaceholderText("Describe the change you want to make to this photo…")
+        self.setPlaceholderText("Describe a new scene to generate from scratch…")
         self.setMinimumHeight(self.MIN_PROMPT_HEIGHT)
         self.setMaximumHeight(self.MAX_PROMPT_HEIGHT)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -1833,7 +1854,7 @@ class DownloadWorker(QThread):
 
     def _resolve_repo_filename(self, api: HfApi, repo_id: str, expected_filename: str, match_tokens: list[str], cache: dict) -> str:
         if repo_id not in cache:
-            cache[repo_id] = api.list_repo_files(repo_id=repo_id)
+            cache[repo_id] = api.list_repo_files(repo_id=repo_id, token=False)
         repo_files = cache[repo_id]
         if expected_filename in repo_files:
             return expected_filename
@@ -1868,10 +1889,40 @@ class DownloadWorker(QThread):
             f"{repo_id!r}. Available candidates did not match tokens: {tokens or 'none'}."
         )
 
-    def run(self):
+    @staticmethod
+    def _friendly_download_error(exc: Exception, repo_id: str, filename: str) -> str:
+        raw = str(exc).strip() or repr(exc)
+        low = raw.lower()
+        if "401" in low or "unauthorized" in low or "invalid username or password" in low:
+            return (
+                f"Hugging Face returned HTTP 401 for {repo_id}/{filename}. "
+                "The app requested this public model anonymously (it does not reuse a saved HF login). "
+                "Verify the repository and exact file still exist and are public; a private or gated "
+                "repository needs its access terms accepted. Details: " + raw[:700]
+            )
+        if "403" in low or "gated" in low or "forbidden" in low:
+            return (
+                f"Hugging Face denied access to {repo_id}/{filename}. This model may be gated or "
+                "restricted; open its model page, accept its terms if required, then retry. Details: "
+                + raw[:700]
+            )
+        if "404" in low or "repositorynotfound" in low or "not found" in low:
+            return (
+                f"Hugging Face could not find the public repository/file {repo_id}/{filename}. "
+                "The model catalog's repository ID or filename may have changed. Details: " + raw[:700]
+            )
+        if "timeout" in low or "timed out" in low or "connection" in low or "network" in low:
+            return (
+                f"Network transfer failed for {repo_id}/{filename}. Check internet access, DNS, "
+                "firewall/proxy settings, and retry; Hugging Face downloads resume from cached partial data. "
+                "Details: " + raw[:700]
+            )
+        return f"Download failed for {repo_id}/{filename}: {raw[:900]}"
+
+    def _run_impl(self):
         files = list(self.model_info.get("files", []))
         if not files:
-            self.progress.emit(100, "Ready", "Built-in engine is ready offline (0 MB download).")
+            self.progress.emit(100, "Ready", "Built-in tools are available offline; this selection has no diffusion model.")
             self.finished.emit(True, "builtin")
             return
 
@@ -1882,105 +1933,142 @@ class DownloadWorker(QThread):
 
         if not has_internet_connection():
             msg = (
-                "No internet connection detected. Connect once to download this model; "
-                "afterward you can work 100% offline."
+                "No connection to huggingface.co was detected. Connect to the internet, check DNS/firewall "
+                "settings, and retry. Completed partial downloads will be reused."
             )
             self.progress.emit(0, "Offline", msg)
             self.finished.emit(False, "offline")
             return
 
-        MODELS_DIR.mkdir(parents=True, exist_ok=True)
         model_dir = model_storage_dir(self.model_info)
-        model_dir.mkdir(parents=True, exist_ok=True)
         total_files = len(files)
         worker_ref = self
-        api = HfApi()
+        # All catalogued repos are public. token=False prevents a stale/expired token
+        # saved by the user's HF CLI from causing 401s against public repositories.
         repo_files_cache: dict[str, list[str]] = {}
-        existing_paths = get_model_paths(self.model_info)
+        current_repo = "Hugging Face"
+        current_filename = "model component"
 
-        for idx, item in enumerate(files):
-            if self._cancelled:
-                self.progress.emit(0, "Cancelled", "Download cancelled by user.")
-                self.finished.emit(False, "cancelled")
-                return
+        try:
+            MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            model_dir.mkdir(parents=True, exist_ok=True)
+            api = HfApi(token=False)
+            existing_paths = get_model_paths(self.model_info)
+            for idx, item in enumerate(files):
+                if self._cancelled:
+                    self.progress.emit(0, "Cancelled", "Download cancelled by user.")
+                    self.finished.emit(False, "cancelled")
+                    return
 
-            role = item["role"]
-            existing_p = existing_paths.get(role)
-            if existing_p and _is_valid_role_candidate(existing_p, role):
-                self.progress.emit(
-                    int(((idx + 1) / total_files) * 100),
-                    "Cached",
-                    f"[{idx + 1}/{total_files}] {existing_p.name}: Already cached locally"
+                role = item["role"]
+                current_repo = item["repo"]
+                current_filename = item["filename"]
+                existing_p = existing_paths.get(role)
+                if existing_p and _is_valid_role_candidate(existing_p, role):
+                    self.progress.emit(
+                        int(((idx + 1) / total_files) * 100),
+                        "Cached",
+                        f"[{idx + 1}/{total_files}] {existing_p.name}: verified local component",
+                    )
+                    continue
+
+                resolved_filename = self._resolve_repo_filename(
+                    api,
+                    current_repo,
+                    current_filename,
+                    item.get("match_tokens", []),
+                    repo_files_cache,
                 )
-                continue
+                current_filename = resolved_filename
+                short_name = Path(resolved_filename).name
+                destination_dir = shared_component_path(item).parent if item.get("shared_key") else model_dir
+                destination_dir.mkdir(parents=True, exist_ok=True)
+                step_prefix = f"[{idx + 1}/{total_files}] {short_name}"
+                self.progress.emit(int((idx / total_files) * 100), "Downloading", f"Connecting: {step_prefix}...")
 
-            resolved_filename = self._resolve_repo_filename(
-                api,
-                item["repo"],
-                item["filename"],
-                item.get("match_tokens", []),
-                repo_files_cache,
-            )
-            short_name = Path(resolved_filename).name
-            destination_dir = shared_component_path(item).parent if item.get("shared_key") else model_dir
-            destination_dir.mkdir(parents=True, exist_ok=True)
-            step_prefix = f"[{idx + 1}/{total_files}] {short_name}"
-            self.progress.emit(int((idx / total_files) * 100), "Downloading", f"Connecting: {step_prefix}...")
+                class QtTqdm(base_tqdm):
+                    def __init__(self, *args, **kwargs):
+                        kwargs["disable"] = False
+                        super().__init__(*args, **kwargs)
+                        self._last_emit = 0.0
 
-            class QtTqdm(base_tqdm):
-                def __init__(self, *args, **kwargs):
-                    kwargs["disable"] = False
-                    super().__init__(*args, **kwargs)
-                    self._last_emit = 0.0
+                    def update(self, n=1):
+                        if worker_ref._cancelled:
+                            raise InterruptedError("Download cancelled by user")
+                        super().update(n)
+                        now = time.monotonic()
+                        if self.total and self.total > 0 and (now - self._last_emit >= 0.12 or self.n >= self.total):
+                            self._last_emit = now
+                            file_pct = min(1.0, self.n / self.total)
+                            overall_pct = int(((idx + file_pct) / total_files) * 100)
+                            done_mb = self.n / (1024 * 1024)
+                            total_mb = self.total / (1024 * 1024)
+                            elapsed = max(0.001, now - self.start_t)
+                            speed_mb = done_mb / elapsed
+                            worker_ref.progress.emit(
+                                overall_pct,
+                                f"Downloading ({idx + 1}/{total_files})",
+                                f"{step_prefix}: {int(file_pct * 100)}% ({done_mb:.0f}/{total_mb:.0f} MB | {speed_mb:.1f} MB/s)",
+                            )
 
-                def update(self, n=1):
-                    if worker_ref._cancelled:
-                        raise InterruptedError("Download cancelled by user")
-                    super().update(n)
-                    now = time.monotonic()
-                    if self.total and self.total > 0 and (now - self._last_emit >= 0.12 or self.n >= self.total):
-                        self._last_emit = now
-                        file_pct = min(1.0, self.n / self.total)
-                        overall_pct = int(((idx + file_pct) / total_files) * 100)
-                        done_mb = self.n / (1024 * 1024)
-                        total_mb = self.total / (1024 * 1024)
-                        elapsed = max(0.001, now - self.start_t)
-                        speed_mb = done_mb / elapsed
-                        worker_ref.progress.emit(
-                            overall_pct,
-                            f"Downloading ({idx + 1}/{total_files})",
-                            f"{step_prefix}: {int(file_pct * 100)}% ({done_mb:.0f}/{total_mb:.0f} MB | {speed_mb:.1f} MB/s)"
-                        )
-
-            try:
-                hf_hub_download(
-                    repo_id=item["repo"],
+                downloaded_path = Path(hf_hub_download(
+                    repo_id=current_repo,
                     filename=resolved_filename,
                     local_dir=str(destination_dir),
-                    token=os.getenv("HF_TOKEN") or None,
-                    tqdm_class=QtTqdm
+                    token=False,
+                    tqdm_class=QtTqdm,
+                ))
+
+                local_filename = item.get("local_filename")
+                if local_filename:
+                    local_destination = model_dir / local_filename
+                    local_destination.parent.mkdir(parents=True, exist_ok=True)
+                    if downloaded_path.resolve() != local_destination.resolve():
+                        shutil.copy2(downloaded_path, local_destination)
+
+                if self._cancelled:
+                    self.progress.emit(0, "Cancelled", "Download cancelled. Partial progress is saved for resume.")
+                    self.finished.emit(False, "cancelled")
+                    return
+
+            installed, missing = get_model_install_status(self.model_info)
+            if not installed:
+                self.progress.emit(
+                    0,
+                    "Verification Failed",
+                    f"Download completed but these components failed validation: {', '.join(missing)}. "
+                    f"Check {model_dir}; corrupt or mismatched files will not be treated as installed.",
                 )
-            except InterruptedError:
-                self.progress.emit(0, "Cancelled", "Download cancelled. Partial progress is saved for resume.")
-                self.finished.emit(False, "cancelled")
-                return
-            except Exception as e:
-                self.progress.emit(0, "Error", f"Download failed on {short_name}: {e}")
-                self.finished.emit(False, str(e))
+                self.finished.emit(False, f"verification_failed: {', '.join(missing)}")
                 return
 
-        installed, missing = get_model_install_status(self.model_info)
-        if not installed:
-            self.progress.emit(
-                0, "Verification Failed",
-                f"Download finished but validation failed for: {', '.join(missing)}. "
-                f"Check {model_dir} and the configured repository filenames."
-            )
-            self.finished.emit(False, f"verification_failed: {', '.join(missing)}")
-            return
-        self.progress.emit(100, "Complete", f"Installed {self.model_info['id']} in {model_dir}. Offline ready.")
-        self.finished.emit(True, str(model_dir))
+            self.progress.emit(100, "Complete", f"Installed and validated {self.model_info['id']} in {model_dir}. Ready for offline use.")
+            self.finished.emit(True, str(model_dir))
+        except InterruptedError:
+            self.progress.emit(0, "Cancelled", "Download cancelled. Partial progress is saved for resume.")
+            self.finished.emit(False, "cancelled")
+        except Exception as exc:
+            friendly = self._friendly_download_error(exc, current_repo, current_filename)
+            self.progress.emit(0, "Download Error", friendly)
+            self.finished.emit(False, friendly)
 
+
+    def run(self):
+        """QThread entry point: no exception is allowed to escape the worker thread."""
+        try:
+            self._run_impl()
+        except Exception as exc:
+            files = self.model_info.get("files", [])
+            first = files[0] if files else {}
+            repo_id = first.get("repo", self.model_info.get("repo", "Hugging Face"))
+            filename = first.get("filename", "model component")
+            message = self._friendly_download_error(exc, repo_id, filename)
+            try:
+                self.progress.emit(0, "Download Error", message)
+                self.finished.emit(False, message)
+            except RuntimeError:
+                # The Qt object may already be shutting down; never re-raise in QThread::run.
+                pass
 
 
 def _get_cascade_classifier_cls():
@@ -2044,7 +2132,7 @@ def _ensure_yunet_model_path() -> str | None:
             repo_id="opencv/face_detection_yunet",
             filename="face_detection_yunet_2023mar.onnx",
             local_dir=str(MODELS_DIR),
-            token=os.getenv("HF_TOKEN") or None,
+            token=False,
         )
         return str(downloaded) if Path(downloaded).is_file() else _resolve_yunet_model_path()
     except Exception:
@@ -2458,8 +2546,8 @@ class EditWorker(QThread):
         mask_img_path: str | None = None,
     ) -> list[str]:
         mid = self.model_info["id"]
-        is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid) or ("sd35" in mid)
-        is_fast_distilled = ("lightning" in mid) or ("z-image" in mid) or ("klein" in mid)
+        is_modern_dit = ("flux" in mid) or ("z-image" in mid) or ("qwen-image-edit" in mid) or ("sdxl-lightning" in mid)
+        is_fast_distilled = ("lightning" in mid) or ("z-image" in mid) or ("klein" in mid) or ("dreamshaper" in mid)
         # Only dedicated reference-edit models use -r; Flux/Z-Image/SD use -i + --strength (+ --mask) so edits anchor to the input pixels.
         is_ref_editor = (
             ("qwen-image-edit" in mid or "flux2-klein" in mid)
@@ -2488,6 +2576,12 @@ class EditWorker(QThread):
                 cmd += ["--llm_vision", str(Path(paths["llm_vision"]).resolve())]
         else:
             cmd = [str(sd_exe), "-m", str(Path(paths["diffusion"]).resolve())]
+
+        # SDXL and SD3-style stacks require external text encoders; attach configured roles.
+        for role, flag in (("clip_l", "--clip_l"), ("clip_g", "--clip_g"), ("t5xxl", "--t5xxl")):
+            component = paths.get(role)
+            if component and Path(component).is_file():
+                cmd += [flag, str(Path(component).resolve())]
 
         if ref_img_path:
             if is_ref_editor:
@@ -2538,13 +2632,19 @@ class EditWorker(QThread):
 
         if "qwen-image-edit" in mid:
             cfg_scale = "2.5"
-        elif "flux2-klein" in mid:
+        elif "dreamshaper" in mid:
+            cfg_scale = "1.5"
+        elif "flux2-klein" in mid or "sdxl-lightning" in mid:
             cfg_scale = "1.0"
         else:
             cfg_scale = "1.0" if is_modern_dit else "5.5"
 
         if "z-image" in mid:
             step_count = max(8, min(14, int(round(8.0 / eff_strength)))) if uses_img2img_strength else 8
+        elif "dreamshaper" in mid:
+            step_count = max(4, min(8, int(round(6.0 / eff_strength)))) if uses_img2img_strength else 6
+        elif "sdxl-lightning" in mid:
+            step_count = 4
         elif is_fast_distilled:
             step_count = max(6, min(14, int(round(5.0 / eff_strength)))) if uses_img2img_strength else 4
         else:
@@ -2553,7 +2653,7 @@ class EditWorker(QThread):
         cmd += [
             "-p", effective_prompt,
             "--cfg-scale", cfg_scale,
-            "--sampling-method", "euler",
+            "--sampling-method", "lcm" if "dreamshaper" in mid else "euler",
             "--steps", str(step_count),
             "-W", str(w),
             "-H", str(h),
@@ -2723,34 +2823,49 @@ class EditWorker(QThread):
 
         # --- TEXT-TO-IMAGE MODE ---
         if not self.image_path:
-            self.progress.emit(15, "Preparing T2I", "Preparing local text-to-image generation...")
+            self.progress.emit(10, "Preparing Generation", "No source photo detected. Preparing a new text-to-image render...")
+            if "qwen-image-edit" in str(self.model_info.get("id", "")).lower():
+                self.progress.emit(0, "Model Not Suitable", "Qwen Image Edit requires an imported reference photo. Select a text-to-image model for a new scene.")
+                self.finished.emit("", "")
+                return
+            if sd_exe is None:
+                self.progress.emit(0, "Diffusion Engine Missing", "Add a compatible sd-cli.exe (or sd.exe) to the app's bin folder to generate images.")
+                self.finished.emit("", "")
+                return
+            if not installed_ok or not paths or not paths.get("diffusion") or not _is_valid_role_candidate(Path(paths["diffusion"]), "diffusion"):
+                detail = ", ".join(missing_files) if missing_files else "no diffusion model is installed for the selected model"
+                self.progress.emit(0, "AI Model Needed", f"Cannot generate a new image: {detail}. Open Settings and install a complete diffusion model stack.")
+                self.finished.emit("", "")
+                return
+
             w, h = self.target_size if self.target_size else (512, 512)
-            if sd_exe is not None and installed_ok and paths:
+            self.progress.emit(18, "Loading Model", f"Preparing {self.model_info['id']} for {w}x{h} text-to-image generation...")
+            try:
                 cmd = self._build_sd_command(sd_exe, paths, out_path, w, h, ref_img_path=None)
                 ok, detail = self._run_sd_subprocess(cmd, base_pct=20)
                 if self._cancelled:
                     self.progress.emit(0, "Cancelled", "Generation cancelled.")
                     self.finished.emit("", "")
                     return
-                if ok and Path(out_path).exists():
-                    self.progress.emit(100, "Complete", f"Generated {w}x{h} image locally.")
-                    self.finished.emit(out_path, "")
+                if not ok or not Path(out_path).is_file():
+                    self.progress.emit(0, "Generation Failed", f"The diffusion engine did not produce an image ({detail}). No placeholder image was saved.")
+                    self.finished.emit("", "")
                     return
-                else:
-                    fallback = self._generate_procedural_placeholder((w, h))
-                    fallback.save(out_path, "PNG")
-                    self.progress.emit(100, "Fallback", f"Diffusion engine notice ({detail}); generated preview canvas.")
-                    self.finished.emit(out_path, "")
+                try:
+                    with Image.open(out_path) as generated:
+                        generated.verify()
+                except Exception as verify_error:
+                    Path(out_path).unlink(missing_ok=True)
+                    self.progress.emit(0, "Invalid Output", f"The diffusion engine created an invalid image file: {verify_error}")
+                    self.finished.emit("", "")
                     return
-
-            fallback = self._generate_procedural_placeholder((w, h))
-            fallback.save(out_path, "PNG")
-            if missing_files:
-                self.progress.emit(100, "Preview Only", f"Missing model files ({', '.join(missing_files)}). Download in Settings.")
-            else:
-                self.progress.emit(100, "Preview Only", "Generated preview canvas (Select & download a diffusion model in Settings).")
-            self.finished.emit(out_path, "")
-            return
+                self.progress.emit(100, "Complete", f"Generated a new {w}x{h} image from your prompt locally.")
+                self.finished.emit(out_path, "")
+                return
+            except Exception as exc:
+                self.progress.emit(0, "Generation Error", f"Could not start text-to-image generation: {exc}")
+                self.finished.emit("", "")
+                return
 
         # --- IMAGE-TO-IMAGE / PROMPT EDIT MODE ---
         self.progress.emit(15, "Preparing Image", "Step 1/2: Opening source image...")
@@ -2940,6 +3055,7 @@ class InteractiveViewport(QWidget):
     requestGenerateMode = Signal()
     promptSubmitted = Signal()
     cropToggledFromDock = Signal(bool)
+    cancelCropRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3159,7 +3275,7 @@ class InteractiveViewport(QWidget):
         self.clear_prompt_btn.setObjectName("ClearPromptBtn")
         self.clear_prompt_btn.setFixedSize(54, 30)
         self.clear_prompt_btn.setCursor(Qt.PointingHandCursor)
-        self.clear_prompt_btn.clicked.connect(self.prompt_input.clear)
+        self.clear_prompt_btn.clicked.connect(self._on_clear_or_cancel_crop)
 
         self.dock_run_btn = QPushButton("Generate")
         self.dock_run_btn.setObjectName("DockRunBtn")
@@ -3180,6 +3296,29 @@ class InteractiveViewport(QWidget):
         self.prompt_input.heightAdjusted.connect(lambda _height: self._position_overlays())
 
         self.apply_theme("dark")
+
+    def set_prompt_mode(self, has_source_image: bool):
+        if has_source_image:
+            self.prompt_input.setPlaceholderText("Describe the edit you want to make to this photo…")
+        else:
+            self.prompt_input.setPlaceholderText("Describe a new scene to generate from scratch…")
+
+    def _set_crop_prompt_control(self, active: bool):
+        if active:
+            self.clear_prompt_btn.setText("Cancel")
+            self.clear_prompt_btn.setFixedWidth(66)
+            self.clear_prompt_btn.setToolTip("Cancel crop mode without clearing your prompt")
+        else:
+            self.clear_prompt_btn.setText("Clear")
+            self.clear_prompt_btn.setFixedWidth(54)
+            self.clear_prompt_btn.setToolTip("Clear the prompt text")
+        self._position_overlays()
+
+    def _on_clear_or_cancel_crop(self):
+        if self.crop_active:
+            self.cancelCropRequested.emit()
+        else:
+            self.prompt_input.clear()
 
     def _make_onboard_card(self, title: str, subtitle: str) -> QPushButton:
         btn = QPushButton(f"{title}\n\n{subtitle}")
@@ -3416,6 +3555,7 @@ class InteractiveViewport(QWidget):
             return
         self.brush_mode = "off"
         self.crop_active = True
+        self._set_crop_prompt_control(True)
         self.crop_aspect = aspect_ratio
         self.dock_crop_btn.blockSignals(True)
         self.dock_crop_btn.setChecked(True)
@@ -3446,6 +3586,7 @@ class InteractiveViewport(QWidget):
 
     def cancel_crop_mode(self):
         self.crop_active = False
+        self._set_crop_prompt_control(False)
         self._crop_drag_mode = None
         self.dock_crop_btn.blockSignals(True)
         self.dock_crop_btn.setChecked(False)
@@ -4253,11 +4394,10 @@ class ImikeepWindow(QMainWindow):
         self.viewport.requestGenerateMode.connect(self.focus_generate_mode)
         self.viewport.promptSubmitted.connect(self.run_edit)
         self.viewport.cropToggledFromDock.connect(self._on_dock_crop_toggled)
+        self.viewport.cancelCropRequested.connect(self._cancel_crop_canvas)
         self.viewport.dock_shuffle_btn.clicked.connect(self._populate_random_presets)
 
-        saved_ar = _CFG.get("output_size", "Original")
-        if saved_ar in ASPECT_RATIOS:
-            self.viewport.dock_ar_combo.setCurrentText(saved_ar)
+        self.viewport.dock_ar_combo.setCurrentText("Original")
         self.viewport.dock_ar_combo.currentTextChanged.connect(self._on_output_size_changed)
         self.viewport.dock_ar_combo.setEnabled(True)
         self.viewport.dock_crop_btn.setEnabled(False)
@@ -4577,6 +4717,7 @@ class ImikeepWindow(QMainWindow):
         self.cutout_rgba_path = None
         self._push_history(path)
         self.viewport.set_images(self.current_image, self.edited_image)
+        self.viewport.set_prompt_mode(bool(self.current_image or self.edited_image))
         self._refresh_filter_previews()
         self._update_resolution_footer(path)
         self.toast.show_message("Restored selected AI generation to the canvas")
@@ -5425,7 +5566,7 @@ class ImikeepWindow(QMainWindow):
     def _on_dock_crop_toggled(self, checked: bool):
         active = self.edited_image or self.current_image
         if not active:
-            self.viewport.dock_crop_btn.setChecked(False)
+            self.viewport.cancel_crop_mode()
             self.toast.show_message("Open a photo first to crop")
             return
         if checked:
@@ -5894,6 +6035,7 @@ class ImikeepWindow(QMainWindow):
         self._reset_tone_sliders(silent=True)
         self._update_history_buttons()
         self.viewport.set_images(self.current_image, None)
+        self.viewport.set_prompt_mode(True)
         self.viewport.dock_crop_btn.setEnabled(True)
         self.viewport.dock_ar_combo.setEnabled(False)
         self._refresh_filter_previews()
@@ -5925,6 +6067,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.hud_split.setChecked(False)
         self.viewport.set_split_mode(False)
         self.viewport.set_images(None, None)
+        self.viewport.set_prompt_mode(False)
         self.viewport.dock_crop_btn.setEnabled(False)
         self.viewport.dock_ar_combo.setEnabled(True)
         self._refresh_filter_previews()
@@ -6036,16 +6179,26 @@ class ImikeepWindow(QMainWindow):
         if self._is_busy:
             self.toast.show_message("Please wait for the current AI task to finish")
             return
+
         active_source = self.edited_image or self.current_image
-        if not active_source:
-            self.toast.show_message("Open a photo first. Imikeep is built for editing existing images.")
-            return
         prompt_txt = sanitize_prompt(self.viewport.prompt_input.toPlainText())
         if not prompt_txt:
             self.viewport.prompt_input.setFocus()
-            self.toast.show_message("Describe the edit you want to make")
+            self.toast.show_message("Describe a scene to generate or an edit to apply")
             return
+
+        selected_model = MODELS_CATALOG[self.model_combo.currentIndex()]
+        if not active_source and "qwen-image-edit" in str(selected_model.get("id", "")).lower():
+            self.toast.show_message(
+                "Qwen Image Edit is reference-photo only. Choose a text-to-image model to create a new scene."
+            )
+            return
+
         self._record_recent_prompt(prompt_txt)
+        if active_source:
+            self.toast.show_message("Applying your prompt to the imported photo…")
+        else:
+            self.toast.show_message("Generating a new image from your scene prompt…")
         self._start_worker(source_path=active_source, quick_tool=None)
 
     def _start_worker(
@@ -6133,6 +6286,7 @@ class ImikeepWindow(QMainWindow):
             self._record_ai_generation(out_path, generation_source)
         self._refresh_ai_generation_history()
         self.viewport.set_images(self.current_image, self.edited_image)
+        self.viewport.set_prompt_mode(bool(self.current_image or self.edited_image))
         self._refresh_filter_previews()
         self._update_resolution_footer(out_path)
         self.toast.show_message("Completed locally")
