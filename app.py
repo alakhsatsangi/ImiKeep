@@ -2557,13 +2557,9 @@ class EditWorker(QThread):
             eff_strength = 1.0
         else:
             raw_s = max(0.20, min(0.95, float(self.strength)))
-            if is_modern_dit:
-                # Calibrate Flow DiT img2img strength so unlocked edits preserve photo structure instead of regenerating from noise.
-                eff_strength = 0.22 + ((raw_s - 0.20) / 0.75) * 0.46
-                if mask_img_path and Path(mask_img_path).exists():
-                    eff_strength = min(0.78, eff_strength + 0.10)
-            else:
-                eff_strength = max(0.25, min(0.92, raw_s))
+            eff_strength = raw_s
+            if mask_img_path and Path(mask_img_path).exists() and is_modern_dit:
+                eff_strength = min(0.95, eff_strength + 0.10)
         uses_img2img_strength = bool(ref_img_path) and not is_ref_editor
 
         if is_modern_dit:
@@ -2576,6 +2572,9 @@ class EditWorker(QThread):
                 cmd += ["--llm_vision", str(Path(paths["llm_vision"]).resolve())]
         else:
             cmd = [str(sd_exe), "-m", str(Path(paths["diffusion"]).resolve())]
+
+        if "sdxl-lightning" in mid:
+            cmd.append("--force-sdxl-vae-conv-scale")
 
         # SDXL and SD3-style stacks require external text encoders; attach configured roles.
         for role, flag in (("clip_l", "--clip_l"), ("clip_g", "--clip_g"), ("t5xxl", "--t5xxl")):
@@ -2592,6 +2591,11 @@ class EditWorker(QThread):
                     cmd += ["--mask", mask_img_path]
 
         effective_prompt = self.prompt
+        if ref_img_path and not is_ref_editor:
+            effective_prompt = (
+                "Edit the provided image according to this instruction: "
+                f"{self.prompt}. Preserve the original framing and all unmentioned details."
+            )
         if is_ref_editor and ref_img_path:
             edit_instruction = (
                 "Edit Picture 1. Apply the requested change to the existing photograph, "
@@ -2640,9 +2644,9 @@ class EditWorker(QThread):
             cfg_scale = "1.0" if is_modern_dit else "5.5"
 
         if "z-image" in mid:
-            step_count = max(8, min(14, int(round(8.0 / eff_strength)))) if uses_img2img_strength else 8
+            step_count = 8
         elif "dreamshaper" in mid:
-            step_count = max(4, min(8, int(round(6.0 / eff_strength)))) if uses_img2img_strength else 6
+            step_count = 6
         elif "sdxl-lightning" in mid:
             step_count = 4
         elif is_fast_distilled:
