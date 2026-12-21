@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc">
+  <title id="title">ImiKeep Studio — Local AI Photo and Design Studio</title>
+  <desc id="desc">Original vector artwork showing a dark photo-editing workspace with image preview and local editing controls.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#10131b"/><stop offset="1" stop-color="#1c2230"/></linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#60a5fa"/><stop offset="1" stop-color="#a78bfa"/></linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9eb9d3"/><stop offset="1" stop-color="#f0bca0"/></linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur stdDeviation="16"/></filter>
+  </defs>
+  <rect width="1200" height="520" rx="28" fill="url(#bg)"/>
+  <circle cx="1060" cy="70" r="200" fill="#6d7fff" opacity=".09"/>
+  <circle cx="140" cy="470" r="220" fill="#38bdf8" opacity=".07"/>
+  <text x="64" y="92" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="700" letter-spacing="4" fill="#93c5fd">LOCAL AI PHOTO &amp; DESIGN</text>
+  <text x="60" y="170" font-family="Segoe UI,Arial,sans-serif" font-size="64" font-weight="800" fill="#f8fafc">ImiKeep Studio</text>
+  <text x="64" y="218" font-family="Segoe UI,Arial,sans-serif" font-size="22" fill="#aab5c8">A private creative workspace that runs on your PC.</text>
+  <g transform="translate(64 270)">
+    <rect width="224" height="44" rx="22" fill="#17283c" stroke="#33516f"/>
+    <circle cx="24" cy="22" r="6" fill="#4ade80"/>
+    <text x="42" y="28" font-family="Segoe UI,Arial,sans-serif" font-size="14" font-weight="700" fill="#dbeafe">LOCAL PROCESSING</text>
+  </g>
+  <g transform="translate(64 336)">
+    <g fill="#d8e0ed" font-family="Segoe UI,Arial,sans-serif" font-size="16"><text y="0">Photo editing</text><text y="34">Background cutout</text><text y="68">Local AI generation</text></g>
+    <g fill="url(#accent)"><circle cx="-17" cy="-5" r="4"/><circle cx="-17" cy="29" r="4"/><circle cx="-17" cy="63" r="4"/></g>
+  </g>
+  <g transform="translate(510 46)">
+    <rect x="20" y="18" width="610" height="420" rx="22" fill="#000" opacity=".35" filter="url(#shadow)"/>
+    <rect width="650" height="430" rx="18" fill="#202633" stroke="#465166"/>
+    <path d="M0 18a18 18 0 0 1 18-18h614a18 18 0 0 1 18 18v40H0z" fill="#252d3b"/>
+    <circle cx="26" cy="27" r="5" fill="#f87171"/><circle cx="46" cy="27" r="5" fill="#fbbf24"/><circle cx="66" cy="27" r="5" fill="#4ade80"/>
+    <text x="92" y="32" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="700" fill="#dbe4f0">IMIKEEp / STUDIO</text>
+    <rect x="20" y="75" width="45" height="312" rx="10" fill="#171d28"/>
+    <g fill="#94a3b8"><rect x="33" y="98" width="19" height="19" rx="5"/><rect x="33" y="146" width="19" height="19" rx="5"/><rect x="33" y="194" width="19" height="19" rx="5"/><rect x="33" y="242" width="19" height="19" rx="5"/><rect x="33" y="290" width="19" height="19" rx="5"/></g>
+    <rect x="82" y="75" width="365" height="312" rx="11" fill="#111722" stroke="#343e50"/>
+    <rect x="96" y="89" width="337" height="284" rx="7" fill="url(#sky)"/>
+    <path d="M96 237 Q160 165 225 230 T433 205 V373 H96Z" fill="#324b62" opacity=".8"/>
+    <path d="M96 290 Q185 230 280 275 T433 258 V373 H96Z" fill="#192e45" opacity=".9"/>
+    <ellipse cx="267" cy="196" rx="55" ry="76" fill="#d3a58e"/>
+    <path d="M212 198 Q198 105 271 117 Q343 120 324 216 Q313 171 287 158 Q254 177 212 198" fill="#332a2b"/>
+    <path d="M186 373 Q196 273 266 268 Q338 271 350 373" fill="#243b55"/>
+    <path d="M229 194 Q241 186 253 194 M281 194 Q293 186 305 194" stroke="#473b3c" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <path d="M259 229 Q272 236 284 228" stroke="#8b5a56" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <rect x="458" y="75" width="172" height="312" rx="11" fill="#171e2a" stroke="#343e50"/>
+    <text x="477" y="103" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="700" fill="#edf2fa">AI STUDIO</text>
+    <rect x="477" y="118" width="134" height="47" rx="7" fill="#242d3d"/>
+    <text x="488" y="137" font-family="Segoe UI,Arial,sans-serif" font-size="10" fill="#aab8cc">Edit strength</text>
+    <rect x="488" y="148" width="110" height="4" rx="2" fill="#39465c"/><rect x="488" y="148" width="61" height="4" rx="2" fill="url(#accent)"/>
+    <text x="477" y="194" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#cbd5e1">IDENTITY LOCK</text>
+    <rect x="477" y="204" width="134" height="28" rx="6" fill="#242d3d"/>
+    <text x="489" y="222" font-family="Segoe UI,Arial,sans-serif" font-size="10" fill="#d8e0ed">Face + Hair</text>
+    <text x="477" y="261" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="700" fill="#cbd5e1">QUICK TOOLS</text>
+    <g fill="#242d3d" stroke="#3d4b60"><rect x="477" y="272" width="63" height="35" rx="6"/><rect x="548" y="272" width="63" height="35" rx="6"/><rect x="477" y="316" width="63" height="35" rx="6"/><rect x="548" y="316" width="63" height="35" rx="6"/></g>
+    <g fill="#dbe4f0" font-family="Segoe UI,Arial,sans-serif" font-size="9" text-anchor="middle"><text x="508" y="293">Blur</text><text x="579" y="293">2×</text><text x="508" y="337">Smooth</text><text x="579" y="337">Relight</text></g>
+    <rect x="82" y="398" width="548" height="20" rx="10" fill="#141b27"/>
+    <circle cx="99" cy="408" r="4" fill="#4ade80"/>
+    <text x="112" y="412" font-family="Segoe UI,Arial,sans-serif" font-size="9" font-weight="700" fill="#a8b5c9">RUNNING LOCALLY</text>
+    <rect x="478" y="402" width="120" height="12" rx="6" fill="#293447"/><rect x="478" y="402" width="74" height="12" rx="6" fill="url(#accent)"/>
+  </g>
+  <text x="1135" y="483" text-anchor="end" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#64748b">Illustrative artwork — not a product screenshot</text>
+</svg>
