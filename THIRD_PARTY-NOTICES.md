@@ -10,7 +10,7 @@ The following dependencies are installed from <strong>requirements.txt</strong>.
 
 | Package | Use in ImiKeep | License / notice | Upstream |
 |---|---|---|---|
-| PySide6 | Qt desktop UI bindings | LGPLv3 / GPLv2 / GPLv3 or Qt commercial terms; check the edition and obligations applicable to your distribution | [Qt for Python](https://doc.qt.io/qtforpython-6/) · [PyPI](https://pypi.org/project/PySide6/) |
+| PySide6 | Qt desktop UI bindings | LGPLv3 / GPLv3 or Qt commercial terms; check the edition and obligations applicable to your distribution | [Qt for Python](https://doc.qt.io/qtforpython-6/) · [PyPI](https://pypi.org/project/PySide6/) |
 | Shiboken6 | Qt/Python binding runtime | Qt for Python licensing terms (LGPL/GPL or commercial) | [Qt for Python](https://doc.qt.io/qtforpython-6/) |
 | opencv-python-headless | Image processing, DNN, face detection | Python wheel wrapper: MIT; OpenCV: Apache-2.0. Wheels may contain additional third-party components, including FFmpeg under LGPL-2.1 | [PyPI licensing notes](https://pypi.org/project/opencv-python-headless/) |
 | NumPy | Array and image calculations | BSD-3-Clause for NumPy; wheels may bundle separately licensed components such as OpenBLAS and libgfortran | [NumPy license](https://github.com/numpy/numpy/blob/main/LICENSE.txt) |
