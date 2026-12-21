@@ -69,10 +69,17 @@ def load_config() -> dict:
 def save_config(updates: dict):
     cfg = load_config()
     cfg.update(updates)
+    temp_path = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
     try:
-        CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        temp_path.replace(CONFIG_FILE)
+    except (OSError, TypeError, ValueError):
+        logging.getLogger(__name__).exception("Could not save ImiKeep preferences")
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 _CFG = load_config()
@@ -470,57 +477,6 @@ def _read_gguf_architecture_info(file_path: Path) -> tuple[str | None, bool]:
             return architecture, True
     except Exception:
         return None, False
-
-
-def read_gguf_architecture(file_path: Path) -> str | None:
-    """Read general.architecture; None is valid for some diffusion GGUFs."""
-    architecture, metadata_valid = _read_gguf_architecture_info(file_path)
-    return architecture if metadata_valid else None
-
-def load_universal_net(model_path: str, config_path: str = "") -> tuple[cv2.dnn.Net, str]:
-    """
-    Auto-detects the best supported backend/target on the user's machine.
-    Uses ENGINE_CLASSIC on OpenCV 5+ only when a GPU target is verified,
-    and uses the default graph engine on CPU with zero warnings.
-    """
-    # Normalize (backend, target) pairs to plain Python ints
-    available = {(int(b), int(t)) for b, t in cv2.dnn.getAvailableBackends()}
-
-    has_cuda = (
-        hasattr(cv2, "cuda")
-        and cv2.cuda.getCudaEnabledDeviceCount() > 0
-        and (cv2.dnn.DNN_BACKEND_CUDA, cv2.dnn.DNN_TARGET_CUDA) in available
-    )
-    has_opencl = (
-        hasattr(cv2, "ocl")
-        and cv2.ocl.haveOpenCL()
-        and (cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_OPENCL) in available
-    )
-
-    if has_cuda:
-        backend, target, device = cv2.dnn.DNN_BACKEND_CUDA, cv2.dnn.DNN_TARGET_CUDA, "CUDA GPU"
-    elif has_opencl:
-        cv2.ocl.setUseOpenCL(True)
-        backend, target, device = cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_OPENCL, "OpenCL GPU"
-    else:
-        backend, target, device = None, None, "CPU"
-
-    # Only force ENGINE_CLASSIC on OpenCV 5+ when accelerating on a GPU
-    kwargs = {}
-    if target is not None and hasattr(cv2.dnn, "ENGINE_CLASSIC"):
-        kwargs["engine"] = cv2.dnn.ENGINE_CLASSIC
-
-    net = (
-        cv2.dnn.readNet(model_path, config_path, **kwargs)
-        if config_path
-        else cv2.dnn.readNet(model_path, **kwargs)
-    )
-
-    if backend is not None and target is not None:
-        net.setPreferableBackend(backend)
-        net.setPreferableTarget(target)
-
-    return net, device
 
 
 def sanitize_prompt(text: str) -> str:
@@ -1216,9 +1172,6 @@ def apply_portrait_lens_blur(orig_rgba: Image.Image, subject_alpha: Image.Image)
 
     blur_k = max(15, (min(w, h) // 22) | 1)
     defocused = cv2.GaussianBlur(rgb_np, (blur_k, blur_k), 0)
-    lum = (0.299 * defocused[..., 0] + 0.587 * defocused[..., 1] + 0.114 * defocused[..., 2]) / 255.0
-    bokeh_glow = np.clip((lum - 0.72) * 3.2, 0.0, 1.0)[..., None]
-    defocused = np.clip(defocused + defocused * bokeh_glow * 0.22, 0, 255)
 
     blended = rgb_np * matte + defocused * (1.0 - matte)
     out = Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
@@ -2440,23 +2393,17 @@ class EditWorker(QThread):
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         tail_lines: list[str] = []
         step_re = re.compile(r"(?:step\s+|[\|\s])(\d+)\s*/\s*(\d+)", re.IGNORECASE)
-
+        proc = None
         try:
-            self._proc = subprocess.Popen(
-                cmd,
-                cwd=str(BIN_DIR),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                bufsize=1,
-                shell=False,
-                creationflags=creation_flags,
+            proc = subprocess.Popen(
+                cmd, cwd=str(BIN_DIR), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace",
+                bufsize=1, shell=False, creationflags=creation_flags,
             )
-            if self._proc.stdout is not None:
-                for raw_line in self._proc.stdout:
+            self._proc = proc
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
                     if self._cancelled:
-                        self.cancel()
                         return False, "Cancelled by user."
                     line = raw_line.strip()
                     if not line:
@@ -2464,27 +2411,50 @@ class EditWorker(QThread):
                     tail_lines.append(line)
                     if len(tail_lines) > 12:
                         tail_lines.pop(0)
-
-                    m = step_re.search(line)
-                    if m:
-                        cur_s, tot_s = int(m.group(1)), max(1, int(m.group(2)))
-                        if 0 < cur_s <= tot_s and tot_s <= 100:
-                            pct = min(95, base_pct + int((cur_s / tot_s) * (95 - base_pct)))
-                            self.progress.emit(pct, f"Denoising {cur_s}/{tot_s}", f"Diffusion step {cur_s}/{tot_s} (running locally)...")
-                    elif "loading" in line.lower() or "vae" in line.lower() or "clip" in line.lower():
+                    match = step_re.search(line)
+                    if match:
+                        current_step = int(match.group(1))
+                        total_steps = max(1, int(match.group(2)))
+                        if 0 < current_step <= total_steps and total_steps <= 100:
+                            pct = min(95, base_pct + int((current_step / total_steps) * (95 - base_pct)))
+                            self.progress.emit(
+                                pct,
+                                f"Denoising {current_step}/{total_steps}",
+                                f"Diffusion step {current_step}/{total_steps} (running locally)...",
+                            )
+                    elif any(token in line.lower() for token in ("loading", "vae", "clip")):
                         self.progress.emit(base_pct, "Loading Weights", line[:95])
-
-            rc = self._proc.wait()
+            return_code = proc.wait()
             if self._cancelled:
                 return False, "Cancelled by user."
-            if rc != 0:
-                err_detail = tail_lines[-1] if tail_lines else f"Exit code {rc}"
-                return False, err_detail
+            if return_code != 0:
+                return False, tail_lines[-1] if tail_lines else f"Exit code {return_code}"
             return True, "OK"
-        except Exception as e:
-            return False, str(e)
+        except Exception as exc:
+            return False, str(exc)
         finally:
-            self._proc = None
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+            if self._proc is proc:
+                self._proc = None
             gc.collect()
 
     def _instant_local_edit(self, orig: Image.Image) -> Image.Image:
@@ -2503,22 +2473,6 @@ class EditWorker(QThread):
             edited = ImageEnhance.Contrast(edited).enhance(1.0 + 0.25 * self.strength)
             edited = ImageEnhance.Color(edited).enhance(1.0 + 0.20 * self.strength)
         return edited.convert("RGBA")
-
-    def _generate_procedural_placeholder(self, size: tuple[int, int]) -> Image.Image:
-        w, h = size
-        y = np.linspace(0, 1, h, dtype=np.float32)[:, None]
-        x = np.linspace(0, 1, w, dtype=np.float32)[None, :]
-        p = self.prompt.lower()
-        if "sunset" in p or "warm" in p or "gold" in p:
-            r = np.clip((0.95 - 0.35 * y) * 255, 0, 255)
-            g = np.clip((0.55 - 0.30 * y + 0.15 * x) * 255, 0, 255)
-            b = np.clip((0.25 + 0.20 * y) * 255, 0, 255)
-        else:
-            r = np.clip((0.15 + 0.25 * x) * 255, 0, 255)
-            g = np.clip((0.22 + 0.35 * (1 - y)) * 255, 0, 255)
-            b = np.clip((0.52 + 0.35 * y) * 255, 0, 255)
-        arr = np.stack([r, g, b], axis=-1).astype(np.uint8)
-        return Image.fromarray(arr, mode="RGB").convert("RGBA")
 
     def _build_backdrop_image(self, size: tuple[int, int], bg_spec: str) -> Image.Image:
         if bg_spec.startswith("image:") and is_safe_image_path(bg_spec[6:]):
@@ -4285,12 +4239,6 @@ class ImikeepWindow(QMainWindow):
         self._retired_workers: list[QThread] = []
         self._is_busy: bool = False
         self.recent_prompts: list[str] = list(_CFG.get("recent_prompts", []))[:3]
-        self.ai_generation_history: list[dict] = [
-            entry for entry in _CFG.get("ai_generation_history", [])
-            if isinstance(entry, dict) and entry.get("path") and entry.get("source")
-            and Path(entry.get("path", "")).exists()
-        ][-60:]
-        self._pending_generation_source: str | None = None
         self.active_filter: str = "Original"
         self.filter_thumbs: dict[str, FilterCardButton] = {}
         self._preset_slots: list = []
@@ -4312,7 +4260,6 @@ class ImikeepWindow(QMainWindow):
         outer_lay.setContentsMargins(8, 6, 8, 6)
         outer_lay.setSpacing(6)
 
-        # Top toolbar.
         self.top_header = QFrame()
         self.top_header.setObjectName("TopChrome")
         self.top_header.setFixedHeight(50)
@@ -4372,7 +4319,6 @@ class ImikeepWindow(QMainWindow):
             th_lay.addWidget(btn)
         outer_lay.addWidget(self.top_header)
 
-        # Left feature navigation rail — Studio, Tone, Filters, Cutout, Settings.
         body_lay = QHBoxLayout()
         body_lay.setContentsMargins(0, 0, 0, 0)
         body_lay.setSpacing(0)
@@ -4416,7 +4362,6 @@ class ImikeepWindow(QMainWindow):
         rail_lay.addStretch(1)
         body_lay.addWidget(self.tool_rail)
 
-        # Central image viewport.
         self.viewport = InteractiveViewport()
         self.viewport.fileDropped.connect(self.load_image_path)
         self.viewport.requestOpen.connect(self.open_photo)
@@ -4439,7 +4384,6 @@ class ImikeepWindow(QMainWindow):
         self._refresh_recent_combo()
         body_lay.addWidget(self.viewport, stretch=1)
 
-        # Right feature inspector content; navigation is intentionally on the left.
         self.inspector_card = QFrame()
         self.inspector_card.setObjectName("InspectorPanel")
         self.inspector_card.setFixedWidth(320)
@@ -4480,7 +4424,6 @@ class ImikeepWindow(QMainWindow):
         insp_outer.addWidget(self.inspector_stack, stretch=1)
         body_lay.addWidget(self.inspector_card)
 
-        # Far-right history rail remains separate from the feature navigation.
         self.history_rail = self._build_history_rail()
         body_lay.addWidget(self.history_rail)
         workspace_body = QWidget()
@@ -4488,7 +4431,6 @@ class ImikeepWindow(QMainWindow):
         workspace_body.setLayout(body_lay)
         outer_lay.addWidget(workspace_body, stretch=1)
 
-        # Compact task/status footer.
         self.phase_badge = QLabel("Phase: Idle")
         self.phase_badge.setObjectName("PhaseBadge")
         self.status_label = QLabel("Ready. Open a photo or describe an edit.")
@@ -4660,7 +4602,6 @@ class ImikeepWindow(QMainWindow):
         quick_lay.addLayout(q_grid)
         lay.addWidget(quick_box)
 
-        # Prompt starters remain at the bottom and show six choices at once.
         suggestions_box = QFrame()
         suggestions_box.setObjectName("PromptCard")
         suggestions_lay = QVBoxLayout(suggestions_box)
@@ -4714,45 +4655,6 @@ class ImikeepWindow(QMainWindow):
             button.setText(label_txt)
             button.setToolTip(full_prompt)
 
-    def _refresh_ai_generation_history(self):
-        # Generation snapshots are shown in the far-right History rail, not in AI Studio.
-        return
-
-    def _record_ai_generation(self, path: str, source: str | None):
-        if not source or not Path(path).exists():
-            return
-        self.ai_generation_history = [x for x in self.ai_generation_history if x.get("path") != path]
-        self.ai_generation_history.append({"path": path, "source": source, "created": time.time()})
-        self.ai_generation_history = self.ai_generation_history[-60:]
-        save_config({"ai_generation_history": self.ai_generation_history})
-        self._refresh_ai_generation_history()
-
-    def _selected_generation_path(self) -> str | None:
-        if not hasattr(self, "ai_generation_list"):
-            return None
-        item = self.ai_generation_list.currentItem()
-        path = item.data(Qt.UserRole) if item else None
-        return path if path and Path(path).exists() else None
-
-    def _preview_selected_generation(self, *_args):
-        path = self._selected_generation_path()
-        if path:
-            GenerationPreviewDialog(path, self).exec()
-
-    def _restore_selected_generation(self):
-        path = self._selected_generation_path()
-        if not path or self._is_busy:
-            return
-        self.edited_image = path
-        self.subject_source_image = path
-        self.cutout_rgba_path = None
-        self._push_history(path)
-        self.viewport.set_images(self.current_image, self.edited_image)
-        self.viewport.set_prompt_mode(bool(self.current_image or self.edited_image))
-        self._refresh_filter_previews()
-        self._update_resolution_footer(path)
-        self.toast.show_message("Restored selected AI generation to the canvas")
-
     def _build_history_rail(self) -> QFrame:
         rail = QFrame()
         rail.setObjectName("HistoryRail")
@@ -4799,7 +4701,7 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Open a photo first to pin a snapshot")
             return
         self._push_history(target)
-        self._record_ai_generation(target, self.current_image)
+
         self.toast.show_message("Pinned snapshot to History rail")
 
     def _sync_history_rail(self):
@@ -5148,7 +5050,6 @@ class ImikeepWindow(QMainWindow):
         bg_hdr.addStretch()
         lay.addLayout(bg_hdr)
 
-        # Color-only swatches: no visible preset names or text labels.
         bg_grid = QGridLayout()
         bg_grid.setSpacing(6)
         for idx, (_b_name, b_param, c1, c2) in enumerate(BACKDROP_PRESETS):
@@ -5396,7 +5297,6 @@ class ImikeepWindow(QMainWindow):
         self.apply_theme()
 
     def apply_theme(self):
-        # Fixed Lumina Darkroom Pro palette from HTML Design 3.
         if self.theme_mode == "white":
             bg = "#F4F5F7"
             surface = "#FFFFFF"
@@ -5546,7 +5446,6 @@ class ImikeepWindow(QMainWindow):
             }}
         """)
 
-        # Keep panel scrolling discoverable without introducing horizontal drift.
         for area in self.findChildren(QScrollArea):
             area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -5694,6 +5593,9 @@ class ImikeepWindow(QMainWindow):
         self.toast.show_message("Exited crop mode")
 
     def _commit_crop_canvas(self):
+        if self._is_busy:
+            self.toast.show_message("Wait for the current task to finish or cancel it before applying a crop")
+            return
         active = self.edited_image or self.current_image
         if not active or not self.viewport.crop_active:
             self.toast.show_message("Activate Crop and adjust the crop frame first")
@@ -6069,20 +5971,28 @@ class ImikeepWindow(QMainWindow):
         self.phase_badge.setText("Phase: Cancelling...")
 
     def open_photo(self):
+        if self._is_busy:
+            self.toast.show_message("Wait for the current task to finish or cancel it before opening another photo")
+            return
         path, _ = QFileDialog.getOpenFileName(self, "Select Local Photo", "", "Images (*.png *.jpg *.jpeg *.webp)")
         if path and is_safe_image_path(path):
             self.load_image_path(path)
 
     def focus_generate_mode(self):
-        if not self.current_image:
-            self.open_photo()
-        if self.current_image:
-            self.nav_btns[0].setChecked(True)
-            self.switch_inspector_page(0)
-            self.viewport.prompt_input.setFocus()
-            self.toast.show_message("Describe the change you want to make, then select Apply Edit")
+        has_source = bool(self.edited_image or self.current_image)
+        self.nav_btns[0].setChecked(True)
+        self.switch_inspector_page(0)
+        self.viewport.set_prompt_mode(has_source)
+        self.viewport.prompt_input.setFocus()
+        if has_source:
+            self.toast.show_message("Describe the edit you want to apply to this photo")
+        else:
+            self.toast.show_message("Describe a new scene to generate locally")
 
     def paste_from_clipboard(self):
+        if self._is_busy:
+            self.toast.show_message("Wait for the current task to finish or cancel it before pasting another image")
+            return
         cb = QApplication.clipboard()
         img = cb.image()
         if not img.isNull():
@@ -6101,6 +6011,19 @@ class ImikeepWindow(QMainWindow):
             self.toast.show_message("Copied image to clipboard")
 
     def load_image_path(self, path: str):
+        if self._is_busy:
+            self.toast.show_message("Wait for the current task to finish or cancel it before changing the photo")
+            return
+        if not is_safe_image_path(path):
+            self.toast.show_message("The selected file is not a supported image")
+            return
+        try:
+            with Image.open(path) as candidate:
+                candidate.verify()
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid Image", f"Could not open this image file:\n{exc}")
+            return
+        path = str(Path(path).resolve())
         self._invalidate_tone_preview_proxy()
         self.current_image = path
         self.edited_image = None
@@ -6119,7 +6042,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.dock_crop_btn.setEnabled(True)
         self.viewport.dock_ar_combo.setEnabled(False)
         self._refresh_filter_previews()
-        self._refresh_ai_generation_history()
+
         self._update_resolution_footer(path)
         self.on_progress(0, "Ready", f"Loaded: {os.path.basename(path)}")
 
@@ -6131,8 +6054,10 @@ class ImikeepWindow(QMainWindow):
             self.footer_res_lbl.setText(f"Resolution: {im.width} x {im.height} px ({im.mode})")
 
     def clear_canvas(self):
+        if self._is_busy:
+            self.toast.show_message("Wait for the current task to finish or cancel it before clearing the canvas")
+            return
         self._invalidate_tone_preview_proxy()
-        cleared_src = self.current_image
         self.current_image = None
         self.edited_image = None
         self.subject_source_image = None
@@ -6151,10 +6076,7 @@ class ImikeepWindow(QMainWindow):
         self.viewport.dock_crop_btn.setEnabled(False)
         self.viewport.dock_ar_combo.setEnabled(True)
         self._refresh_filter_previews()
-        if cleared_src:
-            self.ai_generation_history = [x for x in self.ai_generation_history if x.get("source") != cleared_src]
-            save_config({"ai_generation_history": self.ai_generation_history})
-        self._refresh_ai_generation_history()
+
         self._update_resolution_footer(None)
         self.on_progress(0, "Idle", "Canvas cleared. Ready for Text-to-Image or a new photo.")
 
@@ -6294,7 +6216,6 @@ class ImikeepWindow(QMainWindow):
         if self._is_busy:
             return
         m = MODELS_CATALOG[self.model_combo.currentIndex()]
-        self._pending_generation_source = self.current_image if quick_tool is None else None
         has_source_image = bool(source_path)
         target_size = ASPECT_RATIOS[self.viewport.dock_ar_combo.currentText()] if not has_source_image else None
         init_phase = f"Running {quick_tool.replace('_', ' ').title()}" if quick_tool else "Starting AI Engine"
@@ -6339,10 +6260,7 @@ class ImikeepWindow(QMainWindow):
     def on_finished(self, out_path: str, updated_cutout_path: str):
         self._set_busy_state(False)
         if not out_path or not Path(out_path).exists():
-            self._pending_generation_source = None
             return
-        generation_source = self._pending_generation_source
-        self._pending_generation_source = None
         self._invalidate_tone_preview_proxy()
 
         if not self.current_image:
@@ -6362,9 +6280,6 @@ class ImikeepWindow(QMainWindow):
                 self.cutout_rgba_path = None
             self._push_history(out_path)
 
-        if generation_source:
-            self._record_ai_generation(out_path, generation_source)
-        self._refresh_ai_generation_history()
         self.viewport.set_images(self.current_image, self.edited_image)
         self.viewport.set_prompt_mode(bool(self.current_image or self.edited_image))
         self._refresh_filter_previews()
@@ -6447,15 +6362,12 @@ if __name__ == "__main__":
 
         sys.stderr.write(str(message) + "\n")
 
-    # Install the Qt message handler exactly once.
     qInstallMessageHandler(_qt_msg_filter)
 
-    # Initialize the application.
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
 
-    # Application icon.
     ico_path = BASE_DIR / "icon.ico"
 
     app_icon = (
@@ -6466,10 +6378,8 @@ if __name__ == "__main__":
 
     app.setWindowIcon(app_icon)
 
-    # Initialize and display Imikeep.
     win = ImikeepWindow()
     win.setWindowIcon(app_icon)
     win.show()
 
-    # Start the Qt event loop.
     sys.exit(app.exec())
