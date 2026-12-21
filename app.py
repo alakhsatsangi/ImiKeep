@@ -29,7 +29,7 @@ from tqdm.auto import tqdm as base_tqdm
 
 from PySide6.QtCore import (
     Qt, QThread, Signal, QTimer, QRectF, QPoint, QPointF, QSize,
-    QPropertyAnimation, QEasingCurve
+    QPropertyAnimation, QEasingCurve, qInstallMessageHandler
 )
 from PySide6.QtGui import (
     QPixmap, QFont, QIcon, QPainter, QColor, QPen, QBrush,
@@ -738,10 +738,13 @@ def create_swatch_icon(c1: str, c2: str, size: int = 16) -> QIcon:
 def detect_hardware():
     ram_gb = round(psutil.virtual_memory().total / (1024 ** 3), 1)
     gpu_name = "Integrated / CPU"
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         out = subprocess.check_output(
             ["wmic", "path", "win32_VideoController", "get", "Name"],
-            text=True, stderr=subprocess.DEVNULL
+            text=True,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
         )
         gpus = [line.strip() for line in out.splitlines() if line.strip() and "Name" not in line]
         if gpus:
@@ -750,7 +753,9 @@ def detect_hardware():
         try:
             out = subprocess.check_output(
                 ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name"],
-                text=True, stderr=subprocess.DEVNULL
+                text=True,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
             )
             gpus = [line.strip() for line in out.splitlines() if line.strip()]
             if gpus:
@@ -4304,16 +4309,16 @@ class ImikeepWindow(QMainWindow):
         central.setObjectName("AppRoot")
         self.setCentralWidget(central)
         outer_lay = QVBoxLayout(central)
-        outer_lay.setContentsMargins(10, 8, 10, 7)
-        outer_lay.setSpacing(8)
+        outer_lay.setContentsMargins(8, 6, 8, 6)
+        outer_lay.setSpacing(6)
 
         # Top toolbar.
         self.top_header = QFrame()
         self.top_header.setObjectName("TopChrome")
-        self.top_header.setFixedHeight(48)
+        self.top_header.setFixedHeight(50)
         th_lay = QHBoxLayout(self.top_header)
         th_lay.setContentsMargins(12, 5, 12, 5)
-        th_lay.setSpacing(8)
+        th_lay.setSpacing(9)
         self.logo_lbl = QLabel()
         self.logo_lbl.setFixedSize(24, 24)
         self.brand_lbl = QLabel("Imikeep Studio")
@@ -4321,43 +4326,63 @@ class ImikeepWindow(QMainWindow):
         self.brand_lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
         th_lay.addWidget(self.logo_lbl)
         th_lay.addWidget(self.brand_lbl)
+        self.privacy_pill = QLabel("LOCAL ONLY")
+        self.privacy_pill.setObjectName("PrivacyPill")
+        self.privacy_pill.setAlignment(Qt.AlignCenter)
+        self.privacy_pill.setFixedHeight(22)
+        th_lay.addWidget(self.privacy_pill)
         th_lay.addStretch()
 
         self.top_open_btn = QPushButton("Open Photo")
+        self.top_open_btn.setIcon(create_ui_icon("open", "#F59E0B", 16))
         self.top_open_btn.clicked.connect(self.open_photo)
         self.top_paste_btn = QPushButton("Paste")
+        self.top_paste_btn.setIcon(create_ui_icon("paste", "#9CA3AF", 16))
         self.top_paste_btn.clicked.connect(self.paste_from_clipboard)
         self.top_copy_btn = QPushButton("Copy")
+        self.top_copy_btn.setIcon(create_ui_icon("copy", "#9CA3AF", 16))
         self.top_copy_btn.clicked.connect(self.copy_to_clipboard)
-        self.top_undo_btn = QPushButton("↶")
+        self.top_undo_btn = QPushButton()
         self.top_undo_btn.setFixedWidth(32)
+        self.top_undo_btn.setIcon(create_ui_icon("undo", "#9CA3AF", 16))
+        self.top_undo_btn.setIconSize(QSize(16, 16))
         self.top_undo_btn.setToolTip("Undo (Ctrl+Z)")
         self.top_undo_btn.clicked.connect(self.undo_edit)
-        self.top_redo_btn = QPushButton("↷")
+        self.top_redo_btn = QPushButton()
         self.top_redo_btn.setFixedWidth(32)
+        self.top_redo_btn.setIcon(create_ui_icon("redo", "#9CA3AF", 16))
+        self.top_redo_btn.setIconSize(QSize(16, 16))
         self.top_redo_btn.setToolTip("Redo (Ctrl+Y)")
         self.top_redo_btn.clicked.connect(self.redo_edit)
+        self.theme_top_btn = QPushButton("☼")
+        self.theme_top_btn.setObjectName("ThemeToggle")
+        self.theme_top_btn.setFixedWidth(32)
+        self.theme_top_btn.setToolTip("Switch to light theme")
+        self.theme_top_btn.setAccessibleName("Toggle light and dark theme")
+        self.theme_top_btn.clicked.connect(
+            lambda: self.set_theme("white" if self.theme_mode == "dark" else "dark")
+        )
         self.save_top_btn = QPushButton("Export Photo")
         self.save_top_btn.setObjectName("PrimaryAction")
         self.save_top_btn.clicked.connect(self.save_photo)
         for btn in (self.top_open_btn, self.top_paste_btn, self.top_copy_btn,
-                    self.top_undo_btn, self.top_redo_btn, self.save_top_btn):
+                    self.top_undo_btn, self.top_redo_btn, self.theme_top_btn, self.save_top_btn):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setFixedHeight(30)
             th_lay.addWidget(btn)
         outer_lay.addWidget(self.top_header)
 
-        # Left feature navigation rail — AI Studio, Tone, Filters, Cutout, Models.
+        # Left feature navigation rail — Studio, Tone, Filters, Cutout, Settings.
         body_lay = QHBoxLayout()
         body_lay.setContentsMargins(0, 0, 0, 0)
-        body_lay.setSpacing(9)
+        body_lay.setSpacing(0)
 
         self.tool_rail = QFrame()
         self.tool_rail.setObjectName("ToolRail")
-        self.tool_rail.setFixedWidth(74)
+        self.tool_rail.setFixedWidth(68)
         rail_lay = QVBoxLayout(self.tool_rail)
-        rail_lay.setContentsMargins(6, 10, 6, 10)
-        rail_lay.setSpacing(8)
+        rail_lay.setContentsMargins(6, 8, 6, 8)
+        rail_lay.setSpacing(7)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
@@ -4368,7 +4393,7 @@ class ImikeepWindow(QMainWindow):
             ("Tone", 1),
             ("Filters", 2),
             ("Cutout", 3),
-            ("Models", 4),
+            ("Settings", 4),
         ]
         for (label_txt, idx), icon_kind in zip(nav_specs, self.nav_icon_kinds):
             nb = QToolButton()
@@ -4377,7 +4402,7 @@ class ImikeepWindow(QMainWindow):
             nb.setIcon(create_ui_icon(icon_kind, "#9CA3AF", 19))
             nb.setIconSize(QSize(19, 19))
             nb.setCheckable(True)
-            nb.setFixedSize(60, 58)
+            nb.setFixedSize(56, 58)
             nb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             nb.setCursor(Qt.PointingHandCursor)
             nb.setToolTip(label_txt)
@@ -4417,24 +4442,26 @@ class ImikeepWindow(QMainWindow):
         # Right feature inspector content; navigation is intentionally on the left.
         self.inspector_card = QFrame()
         self.inspector_card.setObjectName("InspectorPanel")
-        self.inspector_card.setFixedWidth(340)
+        self.inspector_card.setFixedWidth(320)
         insp_outer = QVBoxLayout(self.inspector_card)
-        insp_outer.setContentsMargins(10, 0, 10, 10)
-        insp_outer.setSpacing(9)
+        insp_outer.setContentsMargins(0, 0, 0, 0)
+        insp_outer.setSpacing(0)
 
         self.inspector_hdr_bar = QFrame()
         self.inspector_hdr_bar.setObjectName("InspectorHeaderBar")
-        self.inspector_hdr_bar.setFixedHeight(40)
+        self.inspector_hdr_bar.setFixedHeight(44)
         ih_lay = QHBoxLayout(self.inspector_hdr_bar)
-        ih_lay.setContentsMargins(12, 4, 8, 4)
+        ih_lay.setContentsMargins(12, 4, 10, 4)
         ih_lay.setSpacing(8)
-        self._tab_titles = ["AI Studio", "Tone & Light", "39 Film Filters", "Cutout & Crop", "Local Models & Settings"]
+        self._tab_titles = ["AI Studio", "Tone & Light Adjustments", "Creative & Film Filters", "Cutout, Smart Brush & Crop", "Settings & Local Models"]
         self.inspector_title_lbl = QLabel(self._tab_titles[saved_tab])
         self.inspector_title_lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
         ih_lay.addWidget(self.inspector_title_lbl)
         ih_lay.addStretch(1)
-        self.inspector_badge_lbl = QLabel("INSPECTOR")
+        self._tab_badges = ["LOCAL", "LOCAL", "39 LUTS", "ONNX", "LOCAL"]
+        self.inspector_badge_lbl = QLabel(self._tab_badges[saved_tab])
         self.inspector_badge_lbl.setObjectName("InspectorBadge")
+        self.inspector_badge_lbl.setAlignment(Qt.AlignCenter)
         ih_lay.addWidget(self.inspector_badge_lbl)
         insp_outer.addWidget(self.inspector_hdr_bar)
 
@@ -4477,7 +4504,7 @@ class ImikeepWindow(QMainWindow):
 
         self.footer_frame = QFrame()
         self.footer_frame.setObjectName("StatusFooter")
-        self.footer_frame.setFixedHeight(36)
+        self.footer_frame.setFixedHeight(34)
         self.footer_bar = QHBoxLayout(self.footer_frame)
         self.footer_bar.setContentsMargins(10, 3, 10, 3)
         self.footer_bar.setSpacing(9)
@@ -4859,10 +4886,6 @@ class ImikeepWindow(QMainWindow):
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(10)
 
-        title = QLabel("Tone & Light Adjustments")
-        title.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        lay.addWidget(title)
-
         sub = QLabel("Drag sliders to fine-tune light & color. Double-click any bar to reset.")
         sub.setWordWrap(True)
         lay.addWidget(sub)
@@ -4894,19 +4917,34 @@ class ImikeepWindow(QMainWindow):
             ("sharpness", "Sharpness", [(0.0, "#94a3b8"), (0.5, "#38bdf8"), (1.0, "#0284c7")]),
             ("vignette", "Studio Vignette", [(0.0, "#e2e8f0"), (0.5, "#475569"), (1.0, "#090d16")]),
         ]
-        for key, label, stops in tone_specs:
-            lbl = QLabel(f"{label}: 0%")
-            lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+        tone_groups = (
+            ("Light & Exposure", tone_specs[:6]),
+            ("Color & Detail", tone_specs[6:]),
+        )
+        for group_title, group_specs in tone_groups:
+            card = QFrame()
+            card.setObjectName("PromptCard")
+            card_lay = QVBoxLayout(card)
+            card_lay.setContentsMargins(12, 10, 12, 10)
+            card_lay.setSpacing(7)
+            group_lbl = QLabel(group_title)
+            group_lbl.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            card_lay.addWidget(group_lbl)
 
-            sld = GradientSlider(stops=stops, default_val=0)
-            sld.setRange(-100 if key not in ("vignette", "clarity") else 0, 100)
-            sld.setValue(0)
-            sld.valueChanged.connect(lambda val, k=key, l=lbl, n=label: self._on_tone_slider_moved(k, val, l, n))
-            sld.doubleClicked.connect(lambda k=key, n=label: self.toast.show_message(f"Reset {n} to 0%"))
+            for key, label, stops in group_specs:
+                lbl = QLabel(f"{label}: 0%")
+                lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
 
-            s_lay.addWidget(lbl)
-            s_lay.addWidget(sld)
-            self.tone_sliders[key] = (sld, lbl, label)
+                sld = GradientSlider(stops=stops, default_val=0)
+                sld.setRange(-100 if key not in ("vignette", "clarity") else 0, 100)
+                sld.setValue(0)
+                sld.valueChanged.connect(lambda val, k=key, l=lbl, n=label: self._on_tone_slider_moved(k, val, l, n))
+                sld.doubleClicked.connect(lambda k=key, n=label: self.toast.show_message(f"Reset {n} to 0%"))
+
+                card_lay.addWidget(lbl)
+                card_lay.addWidget(sld)
+                self.tone_sliders[key] = (sld, lbl, label)
+            s_lay.addWidget(card)
 
         s_lay.addStretch()
         scroll.setWidget(inner)
@@ -4935,10 +4973,6 @@ class ImikeepWindow(QMainWindow):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(10)
-
-        title = QLabel("Creative & Film Filters")
-        title.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        lay.addWidget(title)
 
         sub = QLabel("Click any live preview card and adjust Filter Intensity below.")
         sub.setWordWrap(True)
@@ -5208,10 +5242,6 @@ class ImikeepWindow(QMainWindow):
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(10)
 
-        title = QLabel("Settings & Local Models")
-        title.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        lay.addWidget(title)
-
         ui_box = QFrame()
         ui_box.setObjectName("PromptCard")
         ui_lay = QVBoxLayout(ui_box)
@@ -5307,9 +5337,16 @@ class ImikeepWindow(QMainWindow):
             if self.viewport.crop_active:
                 self.viewport.cancel_crop_mode()
         self.inspector_title_lbl.setText(self._tab_titles[idx])
+        self.inspector_badge_lbl.setText(self._tab_badges[idx])
         self.inspector_stack.setCurrentIndex(idx)
         for i, button in enumerate(self.nav_btns):
-            button.setChecked(i == idx)
+            is_active = i == idx
+            button.setChecked(is_active)
+            button.setIcon(create_ui_icon(
+                self.nav_icon_kinds[i],
+                self.secondary_color if is_active else self._theme_text_muted,
+                19,
+            ))
         self.stack_fade_anim.stop()
         self.stack_fade_anim.setStartValue(0.55)
         self.stack_fade_anim.setEndValue(1.0)
@@ -5388,6 +5425,17 @@ class ImikeepWindow(QMainWindow):
             stage = "#0F1116"
 
         self.accent_color = primary
+        self.secondary_color = secondary
+        self._theme_text_muted = text_muted
+        self.theme_top_btn.setText("☼" if self.theme_mode == "dark" else "☾")
+        self.theme_top_btn.setToolTip(
+            "Switch to light theme" if self.theme_mode == "dark" else "Switch to dark theme"
+        )
+        self.top_open_btn.setIcon(create_ui_icon("open", primary, 16))
+        self.top_paste_btn.setIcon(create_ui_icon("paste", text_muted, 16))
+        self.top_copy_btn.setIcon(create_ui_icon("copy", text_muted, 16))
+        self.top_undo_btn.setIcon(create_ui_icon("undo", text_muted, 16))
+        self.top_redo_btn.setIcon(create_ui_icon("redo", text_muted, 16))
         self.setStyleSheet(f"""
             QMainWindow, QWidget#AppRoot {{ background: {bg}; color: {text_primary}; }}
             QWidget {{ font-family: 'Segoe UI'; font-size: 9pt; color: {text_primary}; }}
@@ -5408,7 +5456,11 @@ class ImikeepWindow(QMainWindow):
             QFrame#InspectorTabs {{ background: {surface}; border: 0; border-bottom: 1px solid {border}; }}
             QFrame#StatusFooter {{ background: {surface}; border: 0; border-top: 1px solid {border}; }}
             QFrame#PromptInputContainer {{ background: transparent; border: 0; }}
-            QLabel#InspectorBadge {{ color: {text_muted}; font-size: 8px; font-weight: 800; letter-spacing: 0.7px; }}
+            QLabel#InspectorBadge {{
+                color: {secondary}; background: {surface}; border: 1px solid {border};
+                border-radius: 8px; padding: 2px 6px; font-size: 8px; font-weight: 800;
+                letter-spacing: 0.5px;
+            }}
             QToolButton#NavButton {{
                 background: {elevated}; color: {text_muted}; border: 1px solid {border};
                 border-radius: 8px; padding: 4px 2px; font-size: 8pt; font-weight: 700;
@@ -5424,8 +5476,9 @@ class ImikeepWindow(QMainWindow):
             QLabel {{ color: {text_primary}; border: none; background: transparent; }}
             QLabel#PrivacyPill {{
                 color: {text_muted}; border: 1px solid {border}; border-radius: 9px;
-                padding: 3px 7px; font-size: 8px; font-weight: 800;
+                padding: 2px 7px; font-size: 8px; font-weight: 800; letter-spacing: 0.5px;
             }}
+            QLabel#BrandTitle {{ color: {text_primary}; font-size: 11pt; font-weight: 700; }}
             QLabel#FieldLabel {{ color: {text_muted}; font-size: 8.5pt; font-weight: 700; }}
             QLabel#SuggestionText {{
                 color: {text_primary}; font-size: 9pt; line-height: 1.35;
@@ -5453,6 +5506,7 @@ class ImikeepWindow(QMainWindow):
                 font-weight: 800;
             }}
             QPushButton#PrimaryAction:hover {{ background: {primary_hover}; border-color: {primary_hover}; }}
+            QPushButton#ThemeToggle {{ font-size: 13pt; font-weight: 600; padding: 0; }}
             QComboBox, QLineEdit, QPlainTextEdit, QListWidget {{
                 background: {elevated}; color: {text_primary}; border: 1px solid {border};
                 border-radius: 7px; padding: 5px 8px;
@@ -5463,8 +5517,19 @@ class ImikeepWindow(QMainWindow):
                 selection-background-color: {primary}; selection-color: {primary_fg};
             }}
             QScrollArea {{ border: none; background: transparent; }}
-            QScrollBar:vertical, QScrollBar:horizontal {{
-                width: 0px; height: 0px; background: transparent;
+            QScrollBar:vertical {{
+                width: 8px; background: transparent; margin: 3px 1px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {border}; border-radius: 4px; min-height: 28px;
+            }}
+            QScrollBar::handle:vertical:hover {{ background: {text_muted}; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background: transparent; border: none; height: 0;
+            }}
+            QScrollBar:horizontal {{
+                height: 0; background: transparent;
             }}
             QProgressBar {{
                 background: {elevated}; border: 1px solid {border}; border-radius: 4px;
@@ -5481,13 +5546,20 @@ class ImikeepWindow(QMainWindow):
             }}
         """)
 
-        # Hide all scrollbars while retaining wheel/trackpad scrolling where needed.
+        # Keep panel scrolling discoverable without introducing horizontal drift.
         for area in self.findChildren(QScrollArea):
-            area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         for listing in self.findChildren(QListWidget):
-            listing.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            listing.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        for i, button in enumerate(self.nav_btns):
+            button.setIcon(create_ui_icon(
+                self.nav_icon_kinds[i],
+                secondary if button.isChecked() else text_muted,
+                19,
+            ))
 
         primary_btn_css = (
             f"QPushButton {{ background: {primary}; color: {primary_fg}; border: 1px solid {primary}; "
@@ -5525,6 +5597,10 @@ class ImikeepWindow(QMainWindow):
                 QListWidget::item:hover {{ border: 1.5px solid {primary}; }}
             """)
         self.logo_lbl.setPixmap(create_imikeep_icon(22, primary).pixmap(22, 22))
+        ico_path = BASE_DIR / "icon.ico"
+        self.setWindowIcon(
+            QIcon(str(ico_path)) if ico_path.is_file() else create_imikeep_icon(64, primary)
+        )
         self.setWindowIcon(create_imikeep_icon(64, primary))
         self.viewport.apply_theme(self.theme_mode, primary)
         self.toast.apply_theme(self.theme_mode, primary)
@@ -6361,17 +6437,39 @@ class ImikeepWindow(QMainWindow):
         event.accept()
 
 
+
 if __name__ == "__main__":
-    from PySide6.QtCore import qInstallMessageHandler
 
     def _qt_msg_filter(mode, context, message):
-        if "QFont::setPointSize" in message:
+        """Filter a known harmless Qt font warning."""
+        if "QFont::setPointSize" in str(message):
             return
-        sys.stderr.write(message + "\n")
 
+        sys.stderr.write(str(message) + "\n")
+
+    # Install the Qt message handler exactly once.
     qInstallMessageHandler(_qt_msg_filter)
+
+    # Initialize the application.
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
+
+    # Application icon.
+    ico_path = BASE_DIR / "icon.ico"
+
+    app_icon = (
+        QIcon(str(ico_path))
+        if ico_path.is_file()
+        else create_imikeep_icon(64, "#F59E0B")
+    )
+
+    app.setWindowIcon(app_icon)
+
+    # Initialize and display Imikeep.
     win = ImikeepWindow()
+    win.setWindowIcon(app_icon)
     win.show()
+
+    # Start the Qt event loop.
     sys.exit(app.exec())
