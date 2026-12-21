@@ -1,4 +1,4 @@
-# Python & Virtual Environments
+# Python environments and caches
 .venv/
 venv/
 env/
@@ -6,24 +6,28 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# PyInstaller & Inno Setup Build Outputs
+# Build and packaging output
 build/
 dist/
 Output/
 *.spec
 
-# Local AI Models, Binaries & Runtime Cache (Users download locally)
-models/
-bin/
+# User data, local configuration and temporary files
 .imikeep_session/
 imikeep_config.json
 imikeep_last_edit.png
+*.tmp
+*.log
+
+# Locally installed inference engines and model assets
+bin/
+models/
 *.gguf
 *.safetensors
 *.onnx
 *.bin
 
-# OS & Editor Junk
+# Editors and operating-system files
 .DS_Store
 Thumbs.db
 .vscode/
