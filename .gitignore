@@ -32,3 +32,9 @@ models/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local release and installer artifacts (kept out of Git)
+icon.ico
+installer.iss
+logo.png
+ImiKeep-Setup-v1.0.0-win64.exe
