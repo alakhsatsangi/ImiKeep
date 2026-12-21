@@ -219,7 +219,7 @@ MODELS_CATALOG = [
             },
             {
                 "role": "vae",
-                "repo": "Comfy-Org/Flux-2-Dev",
+                "repo": "Comfy-Org/Flux-2-Klein-4B",
                 "filename": "split_files/vae/flux2-vae.safetensors",
                 "match_tokens": ["vae", ".safetensors"],
             },
@@ -286,7 +286,7 @@ MODELS_CATALOG = [
             },
             {
                 "role": "vae",
-                "repo": "Comfy-Org/Flux-2-Dev",
+                "repo": "Comfy-Org/Flux-2-Klein-4B",
                 "filename": "split_files/vae/flux2-vae.safetensors",
                 "match_tokens": ["vae", ".safetensors"],
             },
@@ -2630,7 +2630,7 @@ class EditWorker(QThread):
             cmd += ["--flow-shift", "3"]
         return cmd
     
-    def run(self):
+    def _run_impl(self):
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
         ts = int(time.time() * 1000)
         out_path = str((SESSION_DIR / f"edit_{ts}.png").resolve())
@@ -2954,6 +2954,17 @@ class EditWorker(QThread):
                         pass
             self.progress.emit(0, "Image Preparation Error", f"Could not prepare image for inference: {e}")
             self.finished.emit("", "")
+
+    def run(self):
+        try:
+            self._run_impl()
+        except Exception as exc:
+            self.cancel()
+            try:
+                self.progress.emit(0, "Task Failed", f"Local processing failed: {exc}")
+                self.finished.emit("", "")
+            except RuntimeError:
+                pass
 
 
 class GenerationPreviewDialog(QDialog):
