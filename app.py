@@ -44,7 +44,8 @@ from PySide6.QtWidgets import (
 )
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-BIN_DIR = BASE_DIR / "bin"
+BUNDLE_DIR = Path(sys._MEIPASS) if (getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")) else BASE_DIR
+BIN_DIR = (BUNDLE_DIR / "bin") if (BUNDLE_DIR / "bin").is_dir() else (BASE_DIR / "bin")
 SESSION_DIR = BASE_DIR / ".imikeep_session"
 CONFIG_FILE = BASE_DIR / "imikeep_config.json"
 
@@ -588,6 +589,14 @@ def create_imikeep_icon(size: int = 64, accent_hex: str = "#F59E0B") -> QIcon:
 
     p.end()
     return QIcon(pix)
+
+
+def resolve_bundled_icon(fallback_accent: str = "#F59E0B") -> QIcon:
+    for folder in dict.fromkeys((BUNDLE_DIR, BASE_DIR)):
+        ico_path = folder / "icon.ico"
+        if ico_path.is_file():
+            return QIcon(str(ico_path))
+    return create_imikeep_icon(64, fallback_accent)
 
 
 def create_ui_icon(kind: str, color_hex: str = "#e2e8f0", size: int = 18) -> QIcon:
@@ -4475,7 +4484,7 @@ class ImikeepWindow(QMainWindow):
         outer_lay.addWidget(self.footer_frame)
 
         self.toast = ToastNotification(self)
-        self.setWindowIcon(create_imikeep_icon(64, self.accent_color))
+        self.setWindowIcon(resolve_bundled_icon(self.accent_color))
 
         QShortcut(QKeySequence.Open, self, activated=self.open_photo)
         QShortcut(QKeySequence.Save, self, activated=self.save_photo)
@@ -5507,11 +5516,7 @@ class ImikeepWindow(QMainWindow):
                 QListWidget::item:hover {{ border: 1.5px solid {primary}; }}
             """)
         self.logo_lbl.setPixmap(create_imikeep_icon(22, primary).pixmap(22, 22))
-        ico_path = BASE_DIR / "icon.ico"
-        self.setWindowIcon(
-            QIcon(str(ico_path)) if ico_path.is_file() else create_imikeep_icon(64, primary)
-        )
-        self.setWindowIcon(create_imikeep_icon(64, primary))
+        self.setWindowIcon(resolve_bundled_icon(primary))
         self.viewport.apply_theme(self.theme_mode, primary)
         self.toast.apply_theme(self.theme_mode, primary)
         self.update_model_info()
@@ -6365,6 +6370,9 @@ class ImikeepWindow(QMainWindow):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AlakhMedia.ImikeepStudio.1.0")
 
     def _qt_msg_filter(mode, context, message):
         """Filter a known harmless Qt font warning."""
@@ -6379,18 +6387,12 @@ if __name__ == "__main__":
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
 
-    ico_path = BASE_DIR / "icon.ico"
-
-    app_icon = (
-        QIcon(str(ico_path))
-        if ico_path.is_file()
-        else create_imikeep_icon(64, "#F59E0B")
-    )
-
+    app_icon = resolve_bundled_icon("#F59E0B")
     app.setWindowIcon(app_icon)
 
     win = ImikeepWindow()
     win.setWindowIcon(app_icon)
-    win.show()
+    win.setWindowState(Qt.WindowMaximized)
+    win.showMaximized()
 
     sys.exit(app.exec())
