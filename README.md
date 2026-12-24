@@ -1,6 +1,6 @@
 # ImiKeep Studio
 
-![ImiKeep Studio — original vector banner](assets/imikeep-banner.svg)
+![ImiKeep Studio — original vector banner](assets/imikeep-banner.png)
 
 **A local-first AI photo editor and image studio for Windows.** ImiKeep combines practical photo tools with optional local diffusion models, so your editing workflow can stay on your own computer.
 
@@ -110,7 +110,7 @@ The following runtime folders are intentionally excluded from Git:
 ├── THIRD_PARTY-NOTICES.md
 ├── README.md
 ├── assets/
-│   └── imikeep-banner.svg
+│   └── imikeep-banner.png
 ├── bin/                       # User-provided stable-diffusion.cpp executable and DLLs
 ├── models/                    # Downloaded model weights and optional ONNX assets
 ├── .imikeep_session/          # Temporary images created during the session
