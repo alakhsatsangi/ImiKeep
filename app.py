@@ -591,12 +591,59 @@ def create_imikeep_icon(size: int = 64, accent_hex: str = "#F59E0B") -> QIcon:
     return QIcon(pix)
 
 
-def resolve_bundled_icon(fallback_accent: str = "#F59E0B") -> QIcon:
-    for folder in dict.fromkeys((BUNDLE_DIR, BASE_DIR)):
-        ico_path = folder / "icon.ico"
+def find_bundled_icon_path() -> str:
+    from pathlib import Path
+    search_dirs = [BUNDLE_DIR, BASE_DIR]
+    if getattr(sys, "frozen", False):
+        search_dirs.append(Path(sys.executable).resolve().parent)
+
+    for folder in dict.fromkeys(search_dirs):
+        ico_path = Path(folder) / "icon.ico"
         if ico_path.is_file():
-            return QIcon(str(ico_path))
-    return create_imikeep_icon(64, fallback_accent)
+            return str(ico_path)
+    return ""
+
+
+def resolve_bundled_icon(fallback_accent: str = "#F59E0B") -> QIcon:
+    ico_path = find_bundled_icon_path()
+    if ico_path:
+        icon = QIcon(ico_path)
+        if not icon.isNull() and icon.availableSizes():
+            return icon
+    return create_imikeep_icon(256, fallback_accent)
+
+
+def apply_native_win32_icon(window, ico_path: str) -> None:
+    if sys.platform != "win32" or not ico_path:
+        return
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+        ]
+        user32.SendMessageW.restype = wintypes.LPARAM
+
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x00000010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+
+        hwnd = int(window.winId())
+        hicon_big = user32.LoadImageW(None, ico_path, IMAGE_ICON, 256, 256, LR_LOADFROMFILE)
+        hicon_small = user32.LoadImageW(None, ico_path, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+    except Exception:
+        pass
 
 
 def create_ui_icon(kind: str, color_hex: str = "#e2e8f0", size: int = 18) -> QIcon:
@@ -6368,11 +6415,15 @@ class ImikeepWindow(QMainWindow):
         event.accept()
 
 
-
+import ctypes
 if __name__ == "__main__":
     if sys.platform == "win32":
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AlakhMedia.ImikeepStudio.1.0")
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "AlakhMedia.ImikeepStudio.Desktop.1"
+            )
+        except Exception:
+            pass
 
     def _qt_msg_filter(mode, context, message):
         """Filter a known harmless Qt font warning."""
@@ -6387,6 +6438,7 @@ if __name__ == "__main__":
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
 
+    ico_path = find_bundled_icon_path()
     app_icon = resolve_bundled_icon("#F59E0B")
     app.setWindowIcon(app_icon)
 
@@ -6394,5 +6446,6 @@ if __name__ == "__main__":
     win.setWindowIcon(app_icon)
     win.setWindowState(Qt.WindowMaximized)
     win.showMaximized()
+    apply_native_win32_icon(win, ico_path)
 
     sys.exit(app.exec())
